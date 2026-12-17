@@ -1,8 +1,8 @@
-# 🧱 Brickwise
+# 🧱 BrickLoop
 
 **Human-in-the-loop part detection for LEGO Technic: it finds parts it has never seen, asks you to label them, learns them, and detects them automatically once it is accurate enough.**
 
-Brickwise is built on a YOLO11-seg model trained on 8 LEGO Technic part classes. It adds a learning loop around that model:
+BrickLoop is built on a YOLO11-seg model trained on 8 LEGO Technic part classes. It adds a learning loop around that model:
 
 1. **Discover**: finds objects the model doesn't know and asks *"New part found. Label it?"*
 2. **Learn instantly**: a labelled part goes into an embedding-based prototype memory and is suggested again within seconds, with no retraining.
@@ -76,7 +76,7 @@ In the demo, `long_friction_pin_3L` is hidden from the base model **M0** and tre
 ## Project structure
 
 ```
-brickwise/
+brickloop/
 ├── core/
 │   ├── db.py            # SQLite schema and helpers
 │   ├── infer.py         # YOLO + tracking + blur filter + caching
@@ -106,8 +106,8 @@ brickwise/
 ## Setup
 
 ```bash
-git clone https://github.com/<your-username>/brickwise.git
-cd brickwise
+git clone https://github.com/<your-username>/brickLoop.git
+cd brickLoop
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
