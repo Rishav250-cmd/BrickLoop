@@ -62,6 +62,8 @@ def evaluate_frames(video_dir: Path, frames: list[dict], novelty_results: list[d
     surfaced_members: dict[str, list[bool]] = {}
     hidden_total = all_hidden_covered = surfaced_hidden_covered = 0
     first_found = surfaced_first_found = None
+    final_clusters = novelty_results[-1]["clusters"] if novelty_results else []
+    surfaced_ids = {str(cluster.get("id")) for cluster in final_clusters if cluster.get("status") == "asked"}
     for frame, novelty in zip(frames, novelty_results):
         gt_boxes = ground_truth_hidden_boxes(video_dir, frame["image_path"], hidden_class, class_names)
         hidden_total += len(gt_boxes)
@@ -75,13 +77,13 @@ def evaluate_frames(video_dir: Path, frames: list[dict], novelty_results: list[d
             covered.update(matched)
             if is_hidden and (first_found is None or frame_idx < first_found):
                 first_found = frame_idx
-            if proposal.get("surfaced", False):
+            if cluster_id in surfaced_ids:
                 surfaced_members.setdefault(cluster_id, []).append(is_hidden)
                 if is_hidden and (surfaced_first_found is None or frame_idx < surfaced_first_found):
                     surfaced_first_found = frame_idx
         surfaced_covered = set()
         for proposal in novelty["novel"]:
-            if not proposal.get("surfaced", False):
+            if str(proposal.get("cluster_id")) not in surfaced_ids:
                 continue
             for idx, gt in enumerate(gt_boxes):
                 if box_iou(proposal["bbox"], gt) > 0.5:

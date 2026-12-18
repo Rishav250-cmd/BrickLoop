@@ -1,8 +1,10 @@
 """Synthetic checks for proposal filtering and embedding cluster merging."""
 
 import numpy as np
+import cv2
 
 from core.novelty import NoveltyDetector
+from scripts.replay import evaluate_frames
 
 
 def test_iou_known_overlap_border_tiny_and_nms_filters():
@@ -58,3 +60,27 @@ def test_known_detection_drop_gate_skips_novelty():
     result = detector.process_frame(frame, known)
     assert result["skip_reason"] == "known_drop"
     assert detector.skip_counts["known_drop"] == 1
+
+
+def test_surfaced_metrics_include_members_seen_while_pending(tmp_path):
+    video = tmp_path / "video"
+    (video / "train" / "images").mkdir(parents=True)
+    (video / "train" / "labels").mkdir(parents=True)
+    frames = []
+    for idx in (0, 6):
+        image_path = video / "train" / "images" / f"frame-{idx}.jpg"
+        cv2.imwrite(str(image_path), np.zeros((100, 100, 3), dtype=np.uint8))
+        (video / "train" / "labels" / f"frame-{idx}.txt").write_text(
+            "0 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4\n"
+        )
+        frames.append({"frame_idx": idx, "image_path": str(image_path)})
+    candidate = {"bbox": [20, 20, 40, 40], "cluster_id": 7}
+    results = [
+        {"novel": [dict(candidate, surfaced=False)], "clusters": [{"id": 7, "status": "pending"}]},
+        {"novel": [dict(candidate, surfaced=True)], "clusters": [{"id": 7, "status": "asked"}]},
+    ]
+    metrics = evaluate_frames(video, frames, results, "hidden", ["hidden"])
+    assert metrics["surfaced_clusters"] == 1
+    assert metrics["surfaced_member_weighted_purity"] == 1.0
+    assert metrics["surfaced_recall"] == 1.0
+    assert metrics["surfaced_first_found_frame"] == 0

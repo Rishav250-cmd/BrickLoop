@@ -163,7 +163,7 @@ NEW PART FOUND: cluster 1 at frame 12
 
 ## Roadmap
 
-- [ ] **Day 1: Core backend.** SQLite schema, inference + tracking + cache, DINOv2 embeddings, prototype memory, novelty detection, replay script
+- [x] **Day 1: Core backend.** SQLite schema, inference + tracking + cache, DINOv2 embeddings, prototype memory, novelty detection, replay script
 - [ ] **Day 2: Dashboard.** Streamlit live view, new-parts inbox (*Label it / Not a part / Later*), review & correct, "confirm all in frame", bulk-fix similar, class manager, click counter
 - [ ] **Day 3: Learning loop.** Dataset builder with replay, background retraining, promotion gate, demotion, end-to-end demo, click-cost chart
 
