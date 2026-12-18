@@ -1,0 +1,17 @@
+weights: data/weights/best.pt
+m0_weights: data/weights/m0.pt
+datasets:
+  - data/annotations/ezyZip
+  - data/annotations/ezyZip-2
+  - data/annotations/ezyZip-3
+hidden_class: long_friction_pin_3L
+device: auto
+embedder: dinov2
+novelty_threshold: 0.73
+keyframe_step: 6
+blur_threshold: 0.47
+known_conf: 0.5
+proposal_conf: 0.05
+db_path: data/hitl.db
+cache_dir: data/cache
+prototypes_dir: data/prototypes

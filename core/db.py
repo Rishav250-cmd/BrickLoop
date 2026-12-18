@@ -1,0 +1,141 @@
+"""SQLite persistence for frames, detections, labels, corrections, and models."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from core.config import load_config
+
+
+KNOWN_CLASSES = {
+    "friction_pin_2L": "black",
+    "frictionless_pin_2L": "grey",
+    "axle_pin_3L": "black",
+    "L_beam_2x4_black": "black",
+    "L_beam_3x5_yellow": "yellow",
+    "beam_1x7_yellow": "yellow",
+    "beam_1x5_yellow": "yellow",
+}
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS part_class (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    colour TEXT,
+    status TEXT NOT NULL CHECK (status IN ('UNKNOWN','LABELLED','LEARNING','CANDIDATE','AUTO')),
+    n_verified INTEGER NOT NULL DEFAULT 0,
+    precision REAL,
+    recall REAL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS frame (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video TEXT NOT NULL,
+    frame_idx INTEGER NOT NULL,
+    image_path TEXT NOT NULL,
+    blur_score REAL,
+    UNIQUE(video, frame_idx)
+);
+CREATE TABLE IF NOT EXISTS detection (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    frame_id INTEGER NOT NULL REFERENCES frame(id) ON DELETE CASCADE,
+    track_id TEXT,
+    class_id INTEGER REFERENCES part_class(id),
+    confidence REAL NOT NULL,
+    bbox TEXT,
+    polygon TEXT,
+    embedding_idx INTEGER,
+    model_version INTEGER REFERENCES model_version(id),
+    source TEXT NOT NULL CHECK (source IN ('model','few-shot','human'))
+);
+CREATE TABLE IF NOT EXISTS label (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    detection_id INTEGER NOT NULL REFERENCES detection(id) ON DELETE CASCADE,
+    class_id INTEGER NOT NULL REFERENCES part_class(id),
+    polygon TEXT,
+    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0,1)),
+    user TEXT,
+    time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS correction (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    detection_id INTEGER REFERENCES detection(id) ON DELETE CASCADE,
+    old_class INTEGER REFERENCES part_class(id),
+    new_class INTEGER REFERENCES part_class(id),
+    kind TEXT NOT NULL CHECK (kind IN ('relabel','not-a-part','missed','mask')),
+    user TEXT,
+    time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    model_version INTEGER REFERENCES model_version(id)
+);
+CREATE TABLE IF NOT EXISTS novel_cluster (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prototype_embedding_idx INTEGER,
+    n_members INTEGER NOT NULL DEFAULT 0,
+    example_detection_ids TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL CHECK (status IN ('asked','labelled','ignored'))
+);
+CREATE TABLE IF NOT EXISTS model_version (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id INTEGER REFERENCES model_version(id),
+    weights_path TEXT NOT NULL,
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    gate_result TEXT,
+    deployed_at TEXT
+);
+"""
+
+
+def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+    """Open a configured SQLite database with foreign key enforcement enabled."""
+    if db_path is None:
+        db_path = load_config()["db_path"]
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
+    """Create schema, seed the seven visible classes, and register baseline v0."""
+    config = load_config()
+    connection = connect(db_path or config["db_path"])
+    connection.executescript(SCHEMA)
+    for name, colour in KNOWN_CLASSES.items():
+        connection.execute(
+            "INSERT OR IGNORE INTO part_class(name, colour, status) VALUES (?, ?, 'AUTO')",
+            (name, colour),
+        )
+    connection.execute(
+        """INSERT INTO model_version(parent_id, weights_path, metrics_json, gate_result)
+           SELECT NULL, ?, ?, 'baseline' WHERE NOT EXISTS (SELECT 1 FROM model_version)""",
+        (config["weights"], json.dumps({"version": "v0"})),
+    )
+    connection.commit()
+    return connection
+
+
+def insert_row(connection: sqlite3.Connection, table: str, values: dict[str, Any]) -> int:
+    """Insert a row into a known table and return its ID."""
+    allowed = {"part_class", "frame", "detection", "label", "correction", "novel_cluster", "model_version"}
+    if table not in allowed or not values:
+        raise ValueError(f"Unsupported table or empty values: {table}")
+    columns = ", ".join(values)
+    placeholders = ", ".join("?" for _ in values)
+    cursor = connection.execute(
+        f"INSERT INTO {table} ({columns}) VALUES ({placeholders})", tuple(values.values())
+    )
+    connection.commit()
+    return int(cursor.lastrowid)
+
+
+def query_rows(connection: sqlite3.Connection, sql: str, parameters: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+    """Run a parameterized read query and return rows."""
+    if not sql.lstrip().lower().startswith("select"):
+        raise ValueError("query_rows accepts SELECT statements only")
+    return connection.execute(sql, parameters).fetchall()

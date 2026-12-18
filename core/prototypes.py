@@ -1,0 +1,134 @@
+"""Similarity search memory for labelled object embeddings."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from core.config import load_config
+
+
+class PrototypeMemory:
+    """Store normalized vectors with FAISS when available, otherwise NumPy."""
+
+    def __init__(self, dimension: int = 384):
+        self.dimension = dimension
+        self.embeddings = np.empty((0, dimension), dtype=np.float32)
+        self.class_ids: list[int | str] = []
+        self.ignored = np.empty((0, dimension), dtype=np.float32)
+        # On macOS, FAISS and PyTorch MPS can load competing libomp runtimes in
+        # one process. Use the equivalent exact NumPy cosine search there.
+        try:
+            if sys.platform == "darwin":
+                raise ImportError("using NumPy on macOS to avoid FAISS/PyTorch OpenMP conflict")
+            import faiss
+
+            self._faiss = faiss
+            self._index = faiss.IndexFlatIP(dimension)
+            self._ignore_index = faiss.IndexFlatIP(dimension)
+        except ImportError:
+            self._faiss = None
+            self._index = None
+            self._ignore_index = None
+
+    def _vector(self, embedding) -> np.ndarray:
+        vector = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
+        if vector.shape[1] != self.dimension:
+            raise ValueError(f"Expected embedding dimension {self.dimension}, got {vector.shape[1]}")
+        norm = np.linalg.norm(vector, axis=1, keepdims=True)
+        return vector / np.maximum(norm, 1e-12)
+
+    def _rebuild(self) -> None:
+        if self._faiss is not None:
+            self._index = self._faiss.IndexFlatIP(self.dimension)
+            if len(self.embeddings):
+                self._index.add(np.ascontiguousarray(self.embeddings))
+            self._ignore_index = self._faiss.IndexFlatIP(self.dimension)
+            if len(self.ignored):
+                self._ignore_index.add(np.ascontiguousarray(self.ignored))
+
+    def add(self, embedding, class_id: int | str) -> None:
+        vector = self._vector(embedding)
+        self.embeddings = np.concatenate((self.embeddings, vector), axis=0)
+        self.class_ids.append(class_id)
+        if self._faiss is not None:
+            self._index.add(np.ascontiguousarray(vector))
+
+    def query(self, embedding, k: int = 5) -> tuple[int | str | None, float]:
+        if not len(self.embeddings):
+            return None, 0.0
+        vector = self._vector(embedding)
+        count = min(max(1, int(k)), len(self.embeddings))
+        if self._faiss is not None:
+            similarities, indices = self._index.search(np.ascontiguousarray(vector), count)
+            sims, idxs = similarities[0], indices[0]
+        else:
+            sims_all = self.embeddings @ vector[0]
+            idxs = np.argsort(sims_all)[::-1][:count]
+            sims = sims_all[idxs]
+        votes: dict[int | str, list[float]] = {}
+        for index, similarity in zip(idxs, sims):
+            if index < 0:
+                continue
+            votes.setdefault(self.class_ids[int(index)], []).append(float(similarity))
+        winner = max(votes, key=lambda label: (len(votes[label]), float(np.mean(votes[label]))))
+        return winner, float(np.mean(votes[winner]))
+
+    def max_similarity_to_known(self, embedding) -> float:
+        return self.query(embedding, k=1)[1]
+
+    def add_ignore(self, embedding) -> None:
+        vector = self._vector(embedding)
+        self.ignored = np.concatenate((self.ignored, vector), axis=0)
+        if self._faiss is not None:
+            self._ignore_index.add(np.ascontiguousarray(vector))
+
+    def is_ignored(self, embedding, thr: float = 0.8) -> bool:
+        if not len(self.ignored):
+            return False
+        vector = self._vector(embedding)
+        if self._faiss is not None:
+            similarity = float(self._ignore_index.search(np.ascontiguousarray(vector), 1)[0][0, 0])
+        else:
+            similarity = float(np.max(self.ignored @ vector[0]))
+        return similarity >= thr
+
+    def remove_class(self, class_id: int | str) -> None:
+        keep = [label != class_id for label in self.class_ids]
+        self.embeddings = self.embeddings[np.asarray(keep, dtype=bool)]
+        self.class_ids = [label for label in self.class_ids if label != class_id]
+        self._rebuild()
+
+    def save(self, path: str | Path | None = None) -> Path:
+        if path is None:
+            path = load_config()["prototypes_dir"]
+        target = Path(path)
+        if target.suffix != ".npz":
+            target.mkdir(parents=True, exist_ok=True)
+            target = target / "prototypes.npz"
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        labels = np.asarray([f"{type(label).__name__}:{label}" for label in self.class_ids], dtype=str)
+        np.savez_compressed(target, dimension=self.dimension, embeddings=self.embeddings,
+                            labels=labels, ignored=self.ignored)
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path | None = None) -> "PrototypeMemory":
+        if path is None:
+            path = load_config()["prototypes_dir"]
+        source = Path(path)
+        if source.is_dir():
+            source = source / "prototypes.npz"
+        with np.load(source, allow_pickle=False) as data:
+            memory = cls(int(data["dimension"]))
+            memory.embeddings = np.asarray(data["embeddings"], dtype=np.float32)
+            memory.ignored = np.asarray(data["ignored"], dtype=np.float32)
+            memory.class_ids = []
+            for value in data["labels"].tolist():
+                kind, label = value.split(":", 1)
+                memory.class_ids.append(int(label) if kind == "int" else label)
+        memory._rebuild()
+        return memory

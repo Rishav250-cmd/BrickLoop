@@ -1,0 +1,44 @@
+"""Load project configuration and resolve paths relative to the project root."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = PROJECT_ROOT / "config.yaml"
+
+
+def _available_device(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    try:
+        import torch
+
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+    except ImportError:
+        pass
+    return "cpu"
+
+
+def load_config(path: str | Path = CONFIG_PATH) -> dict[str, Any]:
+    """Read YAML config, resolving project-relative path values to absolute paths."""
+    config_path = Path(path).expanduser()
+    if not config_path.is_absolute():
+        config_path = (PROJECT_ROOT / config_path).resolve()
+    with config_path.open(encoding="utf-8") as stream:
+        config = yaml.safe_load(stream) or {}
+
+    for key in ("weights", "m0_weights", "db_path", "cache_dir", "prototypes_dir"):
+        value = Path(config[key]).expanduser()
+        config[key] = str(value if value.is_absolute() else (PROJECT_ROOT / value).resolve())
+    config["datasets"] = [
+        str((PROJECT_ROOT / value).resolve()) if not Path(value).is_absolute() else str(Path(value))
+        for value in config["datasets"]
+    ]
+    config["device"] = _available_device(config.get("device", "auto"))
+    return config
