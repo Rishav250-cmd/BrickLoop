@@ -123,7 +123,7 @@ datasets:
   - data/annotations/ezyZip-3
 hidden_class: long_friction_pin_3L
 device: mps                        # mps (Apple Silicon), cuda, or cpu
-novelty_threshold: 0.6
+novelty_threshold: 0.73
 keyframe_step: 6
 blur_threshold: 0.47
 ```
@@ -166,6 +166,24 @@ NEW PART FOUND: cluster 1 at frame 12
 - [ ] **Day 1: Core backend.** SQLite schema, inference + tracking + cache, DINOv2 embeddings, prototype memory, novelty detection, replay script
 - [ ] **Day 2: Dashboard.** Streamlit live view, new-parts inbox (*Label it / Not a part / Later*), review & correct, "confirm all in frame", bulk-fix similar, class manager, click counter
 - [ ] **Day 3: Learning loop.** Dataset builder with replay, background retraining, promotion gate, demotion, end-to-end demo, click-cost chart
+
+## Day 1 - how to run
+
+```bash
+# Seed the known-class prototype memory; the hidden class is excluded
+python scripts/seed_prototypes.py
+
+# Replay key frames and report novel clusters against ground-truth labels
+python scripts/replay.py --video ezyZip
+
+# Compare nearby novelty thresholds
+python scripts/tune_threshold.py
+
+# Run the core tests
+pytest -q
+```
+
+When `data/weights/m0.pt` is absent, replay uses `best.pt` and treats `long_friction_pin_3L` as unknown.
 
 **Future work:** React dashboard, FastAPI + WebSocket, PostgreSQL / MinIO, Redis + Celery labelling queue, MLflow model registry, TensorRT edge deployment, drift monitoring, user roles and review.
 

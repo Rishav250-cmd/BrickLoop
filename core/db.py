@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS novel_cluster (
     prototype_embedding_idx INTEGER,
     n_members INTEGER NOT NULL DEFAULT 0,
     example_detection_ids TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL CHECK (status IN ('asked','labelled','ignored'))
+    status TEXT NOT NULL CHECK (status IN ('pending','asked','labelled','ignored'))
 );
 CREATE TABLE IF NOT EXISTS model_version (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,6 +87,29 @@ CREATE TABLE IF NOT EXISTS model_version (
     deployed_at TEXT
 );
 """
+
+
+def _ensure_pending_clusters(connection: sqlite3.Connection) -> None:
+    """Migrate older novel_cluster tables to include the pending review state."""
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='novel_cluster'"
+    ).fetchone()
+    if row is None or "pending" in (row["sql"] or ""):
+        return
+    connection.execute("BEGIN")
+    connection.execute("""CREATE TABLE novel_cluster_migrated (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        prototype_embedding_idx INTEGER,
+        n_members INTEGER NOT NULL DEFAULT 0,
+        example_detection_ids TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL CHECK (status IN ('pending','asked','labelled','ignored'))
+    )""")
+    connection.execute("""INSERT INTO novel_cluster_migrated
+        (id, prototype_embedding_idx, n_members, example_detection_ids, status)
+        SELECT id, prototype_embedding_idx, n_members, example_detection_ids, status FROM novel_cluster""")
+    connection.execute("DROP TABLE novel_cluster")
+    connection.execute("ALTER TABLE novel_cluster_migrated RENAME TO novel_cluster")
+    connection.commit()
 
 
 def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
@@ -106,6 +129,7 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
     config = load_config()
     connection = connect(db_path or config["db_path"])
     connection.executescript(SCHEMA)
+    _ensure_pending_clusters(connection)
     for name, colour in KNOWN_CLASSES.items():
         connection.execute(
             "INSERT OR IGNORE INTO part_class(name, colour, status) VALUES (?, ?, 'AUTO')",

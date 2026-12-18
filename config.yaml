@@ -7,7 +7,11 @@ datasets:
 hidden_class: long_friction_pin_3L
 device: auto
 embedder: dinov2
+use_sam: false
 novelty_threshold: 0.73
+min_cluster_members: 3
+min_cluster_keyframes: 2
+novelty_drop_ratio: 0.3
 keyframe_step: 6
 blur_threshold: 0.47
 known_conf: 0.5
