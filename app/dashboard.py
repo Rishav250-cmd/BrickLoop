@@ -1,0 +1,384 @@
+"""Streamlit review dashboard. This page reads cached inference and SQLite only."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import cv2
+import numpy as np
+import streamlit as st
+from PIL import Image, ImageDraw
+
+from core.actions import defer_cluster, ignore_cluster, label_cluster
+from core.config import load_config
+from core.db import init_db
+from core.prototypes import PrototypeMemory
+from core.suggest import suggest_detection
+
+
+COLORS = {
+    "friction_pin_2L": (35, 35, 35),
+    "frictionless_pin_2L": (115, 120, 130),
+    "long_friction_pin_3L": (35, 115, 235),
+    "axle_pin_3L": (130, 50, 190),
+    "L_beam_2x4_black": (20, 20, 20),
+    "L_beam_3x5_yellow": (245, 190, 20),
+    "beam_1x7_yellow": (245, 150, 25),
+    "beam_1x5_yellow": (235, 215, 25),
+}
+DEFAULT_COLOR = (30, 170, 190)
+
+
+@st.cache_resource
+def database() -> sqlite3.Connection:
+    return init_db()
+
+
+def _model_version(connection: sqlite3.Connection, config: dict, model: str):
+    weight_path = config["m0_weights"] if model == "m0" else config["weights"]
+    return connection.execute(
+        "SELECT id FROM model_version WHERE weights_path=? ORDER BY id DESC LIMIT 1", (weight_path,)
+    ).fetchone()
+
+
+def _frames(connection: sqlite3.Connection, video: str, model_version: int):
+    return connection.execute(
+        """SELECT f.* FROM frame f WHERE f.video=? AND EXISTS
+           (SELECT 1 FROM detection d WHERE d.frame_id=f.id AND d.model_version=?)
+           ORDER BY f.frame_idx""", (video, model_version)
+    ).fetchall()
+
+
+def _detections(connection: sqlite3.Connection, frame_id: int, model_version: int):
+    return connection.execute(
+        """SELECT d.*, c.name AS class_name, c.status AS class_status, c.colour AS class_colour
+           FROM detection d LEFT JOIN part_class c ON c.id=d.class_id
+           WHERE d.frame_id=? AND d.model_version=? ORDER BY d.embedding_idx, d.id""",
+        (frame_id, model_version),
+    ).fetchall()
+
+
+def _embedding(connection: sqlite3.Connection, detection, video: str, frame_idx: int,
+               config: dict) -> np.ndarray | None:
+    row = connection.execute(
+        "SELECT dimension, vector FROM detection_embedding WHERE detection_id=?", (detection["id"],)
+    ).fetchone()
+    if row:
+        return np.frombuffer(row["vector"], dtype=np.float32, count=row["dimension"]).copy()
+    idx = detection["embedding_idx"]
+    if idx is None or idx >= 10000:
+        return None
+    cache_path = Path(config["cache_dir"]) / video / f"{frame_idx}.npz"
+    if not cache_path.exists():
+        return None
+    try:
+        with np.load(cache_path, allow_pickle=False) as data:
+            if idx < len(data["embeddings"]):
+                return data["embeddings"][idx].astype(np.float32)
+    except (OSError, KeyError, ValueError):
+        return None
+    return None
+
+
+def _draw_dashed(draw: ImageDraw.ImageDraw, points: list[tuple[int, int]], color, width=3):
+    if len(points) < 2:
+        return
+    path = points + [points[0]]
+    for start, end in zip(path[:-1], path[1:]):
+        x1, y1 = start
+        x2, y2 = end
+        length = max(1.0, float(np.hypot(x2 - x1, y2 - y1)))
+        dx, dy = (x2 - x1) / length, (y2 - y1) / length
+        pos = 0.0
+        while pos < length:
+            end_pos = min(length, pos + 9.0)
+            draw.line((x1 + dx * pos, y1 + dy * pos, x1 + dx * end_pos, y1 + dy * end_pos),
+                      fill=color, width=width)
+            pos += 15.0
+
+
+def _render_frame(image_path: str, detections, suggestions: dict[int, dict], class_names: dict[int, str]):
+    bgr = cv2.imread(image_path, cv2.IMREAD_COLOR)
+    if bgr is None:
+        return None, {}
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    base = Image.fromarray(rgb).convert("RGBA")
+    mask_layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    mask_draw = ImageDraw.Draw(mask_layer)
+    draw = ImageDraw.Draw(base)
+    counts: dict[str, int] = {}
+    for detection in detections:
+        suggestion = suggestions.get(int(detection["id"]))
+        class_name = suggestion["class_name"] if suggestion else detection["class_name"]
+        if not class_name and detection["embedding_idx"] is not None and detection["embedding_idx"] < 10000:
+            class_name = class_names.get(int(detection["embedding_idx"]), "unknown")
+        class_name = class_name or "novel proposal"
+        color = COLORS.get(class_name, DEFAULT_COLOR)
+        label = (f"? {class_name} {suggestion['similarity']:.2f}" if suggestion else
+                 f"{class_name} {detection['confidence']:.2f}")
+        counts[class_name] = counts.get(class_name, 0) + 1
+        polygon_value = detection["polygon"]
+        try:
+            polygon = json.loads(polygon_value) if polygon_value else None
+        except (TypeError, json.JSONDecodeError):
+            polygon = None
+        if polygon:
+            points_arr = np.asarray(polygon, dtype=np.float32).reshape(-1, 2)
+            points = [(int(x), int(y)) for x, y in points_arr]
+        else:
+            bbox = json.loads(detection["bbox"]) if detection["bbox"] else [0, 0, 0, 0]
+            x1, y1, x2, y2 = map(int, bbox)
+            points = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+        if len(points) >= 3:
+            mask_draw.polygon(points, fill=(*color, 50))
+        if suggestion:
+            _draw_dashed(draw, points, color)
+        elif len(points) >= 3:
+            draw.line(points + [points[0]], fill=color, width=3)
+        x, y = points[0] if points else (0, 0)
+        draw.rectangle((x, max(0, y - 22), x + max(85, len(label) * 7), y), fill=(*color, 220))
+        draw.text((x + 3, max(0, y - 20)), label, fill=(255, 255, 255, 255))
+    composed = Image.alpha_composite(base, mask_layer).convert("RGB")
+    return composed, counts
+
+
+def _cluster_state(config: dict, video: str, cluster_id: int) -> dict:
+    path = Path(config["cache_dir"]) / video / "novel_clusters.json"
+    if not path.exists():
+        return {}
+    state = json.loads(path.read_text(encoding="utf-8"))
+    return next((c for c in state.get("clusters", []) if int(c.get("id", -1)) == cluster_id), {})
+
+
+def _cluster_examples(connection, cluster, config, video):
+    ids = [int(value) for value in json.loads(cluster["example_detection_ids"] or "[]")]
+    if not ids:
+        state = _cluster_state(config, video, int(cluster["id"]))
+        ids = [int(value) for value in state.get("member_ids", [])[:6]]
+    if not ids:
+        return [], None, 0
+    placeholders = ",".join("?" for _ in ids)
+    rows = connection.execute(
+        f"""SELECT d.id,d.bbox,d.polygon,f.image_path,f.frame_idx,f.video FROM detection d
+            JOIN frame f ON f.id=d.frame_id WHERE d.id IN ({placeholders}) ORDER BY f.frame_idx""", ids
+    ).fetchall()
+    return rows, (rows[0]["video"] if rows else video), len(_cluster_state(config, video, int(cluster["id"])).get("member_ids", []))
+
+
+def _crop(image_path: str, bbox_text: str):
+    image = cv2.imread(image_path, cv2.IMREAD_COLOR)
+    if image is None:
+        return None
+    h, w = image.shape[:2]
+    x1, y1, x2, y2 = map(int, json.loads(bbox_text))
+    pad_x, pad_y = int((x2 - x1) * 0.12), int((y2 - y1) * 0.12)
+    crop = image[max(0, y1 - pad_y):min(h, y2 + pad_y), max(0, x1 - pad_x):min(w, x2 + pad_x)]
+    if crop.size == 0:
+        return None
+    return cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+
+
+def _render_live(connection, config, video, model_version, model_name, memory, threshold):
+    frames = _frames(connection, video, model_version)
+    if not frames:
+        st.info("No cached frames for this video/model. Run replay for this model first; the dashboard does not run inference.")
+        return
+    pos_key = f"frame_pos_{video}_{model_name}"
+    st.session_state.setdefault(pos_key, 0)
+    play_key = f"playing_{video}_{model_name}"
+    st.session_state.setdefault(play_key, False)
+    if st.button("⏸ Pause" if st.session_state[play_key] else "▶ Play", key=f"toggle_{play_key}"):
+        st.session_state[play_key] = not st.session_state[play_key]
+        st.rerun()
+
+    @st.fragment(run_every=0.8 if st.session_state[play_key] else None)
+    def controls():
+        current = min(int(st.session_state.get(pos_key, 0)), len(frames) - 1)
+        st.session_state[pos_key] = current
+        if st.session_state[play_key]:
+            current = (current + 1) % len(frames)
+            st.session_state[pos_key] = current
+        left, slider_col, right = st.columns([1, 8, 1])
+        if left.button("◀ Prev", key=f"prev_{pos_key}"):
+            st.session_state[pos_key] = max(0, current - 1)
+            st.rerun()
+        if right.button("Next ▶", key=f"next_{pos_key}"):
+            st.session_state[pos_key] = min(len(frames) - 1, current + 1)
+            st.rerun()
+        with slider_col:
+            selected = st.slider("Key frame", 0, len(frames) - 1, key=pos_key)
+        st.caption(f"Novelty threshold {threshold:.2f} · Few-shot suggestion threshold "
+                   f"{config['suggest_threshold']:.2f}")
+        frame = frames[selected]
+        detections = _detections(connection, frame["id"], model_version)
+        memory_cache = {}
+        suggestions = {}
+        model_classes = {}
+        cache_path = Path(config["cache_dir"]) / video / f"{frame['frame_idx']}.npz"
+        if cache_path.exists():
+            try:
+                with np.load(cache_path, allow_pickle=False) as cache:
+                    model_classes = {idx: str(name) for idx, name in enumerate(cache["class_names"].tolist())}
+            except (OSError, KeyError, ValueError):
+                pass
+        for detection in detections:
+            if detection["class_id"] is not None and detection["confidence"] >= config["known_conf"]:
+                continue
+            vector = _embedding(connection, detection, video, frame["frame_idx"], config)
+            if vector is not None:
+                memory_cache[int(detection["id"])] = vector
+                suggestion = suggest_detection(memory, vector, connection, threshold=config["suggest_threshold"])
+                if suggestion:
+                    suggestions[int(detection["id"])] = suggestion
+        rendered, counts = _render_frame(frame["image_path"], detections, suggestions, model_classes)
+        col_image, col_legend = st.columns([4, 1])
+        with col_image:
+            st.image(rendered if rendered else frame["image_path"], width="stretch")
+            st.caption(f"{video} · frame {frame['frame_idx']} · blur {frame['blur_score'] if frame['blur_score'] is not None else 'n/a'}")
+        with col_legend:
+            st.markdown("**Current frame**")
+            if counts:
+                for class_name, count in sorted(counts.items()):
+                    st.markdown(f"<span style='color:rgb{COLORS.get(class_name, DEFAULT_COLOR)}'>■</span> "
+                                f"{class_name}: {count}", unsafe_allow_html=True)
+            else:
+                st.caption("No detections")
+            if suggestions:
+                st.caption(f"Few-shot suggestions: {len(suggestions)} (dashed outlines)")
+
+    controls()
+
+
+def _render_inbox(connection, config, video):
+    clusters = connection.execute(
+        "SELECT * FROM novel_cluster WHERE status='asked' ORDER BY id DESC"
+    ).fetchall()
+    visible = []
+    for cluster in clusters:
+        examples, cluster_video, member_count = _cluster_examples(connection, cluster, config, video)
+        if cluster_video == video and examples:
+            later = connection.execute(
+                "SELECT MAX(time) FROM events WHERE cluster_id=? AND action='later'", (cluster["id"],)
+            ).fetchone()[0]
+            visible.append((later is not None, later or "", cluster, examples, member_count))
+    visible.sort(key=lambda item: (item[0], item[1], -int(item[2]["id"])))
+    if not visible:
+        st.success("No surfaced novel parts for this video.")
+        return
+    classes = connection.execute("SELECT id,name,status FROM part_class ORDER BY name").fetchall()
+    existing_names = [row["name"] for row in classes]
+    class_by_name = {row["name"]: int(row["id"]) for row in classes}
+    for _, _, cluster, examples, member_count in visible:
+        cluster_id = int(cluster["id"])
+        state = _cluster_state(config, video, cluster_id)
+        first_frame = min(state.get("frame_indices", [row["frame_idx"] for row in examples]))
+        with st.container(border=True):
+            st.subheader(f"New part found · cluster {cluster_id}")
+            st.caption(f"{member_count or cluster['n_members']} members · first frame {first_frame}")
+            crop_cols = st.columns(min(6, max(1, len(examples))))
+            for col, row in zip(crop_cols, examples[:6]):
+                crop = _crop(row["image_path"], row["bbox"])
+                if crop is not None:
+                    col.image(crop, caption=f"frame {row['frame_idx']}", width="stretch")
+            with st.form(f"cluster_action_{cluster_id}"):
+                label_mode = st.radio("Label as", ["Create new class", "Use existing class"],
+                                      horizontal=True, key=f"mode_{cluster_id}")
+                new_name = st.text_input("New class name", key=f"new_name_{cluster_id}")
+                selected_name = st.selectbox("Existing class", existing_names, key=f"existing_{cluster_id}")
+                a, b, c = st.columns(3)
+                label_click = a.form_submit_button("Label it", type="primary")
+                ignore_click = b.form_submit_button("Not a part")
+                later_click = c.form_submit_button("Later")
+            if label_click:
+                try:
+                    if label_mode == "Create new class":
+                        result = label_cluster(connection, cluster_id, video, new_class_name=new_name, config=config)
+                    else:
+                        result = label_cluster(connection, cluster_id, video,
+                                               class_id=class_by_name[selected_name], config=config)
+                    st.success(f"Verified {result['n_items']} detections; added {result['prototypes_added']} prototypes.")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+            elif ignore_click:
+                result = ignore_cluster(connection, cluster_id, video, config=config)
+                st.info(f"Ignored {result['n_items']} detections.")
+                st.rerun()
+            elif later_click:
+                defer_cluster(connection, cluster_id, member_count or int(cluster["n_members"]))
+                st.rerun()
+
+
+def _render_review(connection):
+    st.markdown("#### Verified labels")
+    labels = connection.execute(
+        """SELECT l.id,l.time,l.user,l.verified,c.name,f.video,f.frame_idx,d.confidence
+           FROM label l JOIN part_class c ON c.id=l.class_id JOIN detection d ON d.id=l.detection_id
+           JOIN frame f ON f.id=d.frame_id ORDER BY l.id DESC LIMIT 100"""
+    ).fetchall()
+    if labels:
+        st.dataframe([dict(row) for row in labels], width="stretch", hide_index=True)
+    else:
+        st.caption("No verified labels yet.")
+    st.markdown("#### Corrections")
+    corrections = connection.execute(
+        """SELECT c.id,c.kind,c.user,c.time,old.name AS old_class,new.name AS new_class,f.video,f.frame_idx
+           FROM correction c LEFT JOIN part_class old ON old.id=c.old_class
+           LEFT JOIN part_class new ON new.id=c.new_class LEFT JOIN detection d ON d.id=c.detection_id
+           LEFT JOIN frame f ON f.id=d.frame_id ORDER BY c.id DESC LIMIT 100"""
+    ).fetchall()
+    st.dataframe([dict(row) for row in corrections], width="stretch", hide_index=True)
+
+
+def _render_classes(connection):
+    rows = connection.execute(
+        "SELECT id,name,colour,status,n_verified,precision,recall,created_at FROM part_class ORDER BY id"
+    ).fetchall()
+    st.dataframe([dict(row) for row in rows], width="stretch", hide_index=True)
+
+
+def main():
+    st.set_page_config(page_title="BrickLoop", page_icon="🧱", layout="wide")
+    st.title("🧱 BrickLoop")
+    st.caption("Human-in-the-loop LEGO Technic part discovery")
+    config = load_config()
+    connection = database()
+    memory = PrototypeMemory.load(config["prototypes_dir"])
+
+    with st.sidebar:
+        st.header("Replay")
+        video_names = [Path(dataset).name for dataset in config["datasets"]]
+        video = st.selectbox("Video", video_names)
+        model_name = st.selectbox("Model", ["m0", "best"], index=1)
+        threshold = st.slider("Novelty threshold", 0.0, 1.0,
+                              float(config["novelty_threshold"]), 0.01)
+        clicks = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        st.metric("User clicks", clicks)
+
+    model_row = _model_version(connection, config, model_name)
+    if model_row is None:
+        st.warning(f"No cached results for {model_name}. Run replay with that model first. The dashboard does not run inference.")
+        model_version = -1
+    else:
+        model_version = int(model_row["id"])
+    live_tab, inbox_tab, review_tab, classes_tab = st.tabs(["Live", "New parts", "Review", "Classes"])
+    with live_tab:
+        if model_version >= 0:
+            _render_live(connection, config, video, model_version, model_name, memory, threshold)
+    with inbox_tab:
+        _render_inbox(connection, config, video)
+    with review_tab:
+        _render_review(connection)
+    with classes_tab:
+        _render_classes(connection)
+
+
+if __name__ == "__main__":
+    main()

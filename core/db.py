@@ -78,6 +78,20 @@ CREATE TABLE IF NOT EXISTS novel_cluster (
     example_detection_ids TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL CHECK (status IN ('pending','asked','labelled','ignored'))
 );
+CREATE TABLE IF NOT EXISTS detection_embedding (
+    detection_id INTEGER PRIMARY KEY REFERENCES detection(id) ON DELETE CASCADE,
+    dimension INTEGER NOT NULL,
+    vector BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    action TEXT NOT NULL,
+    cluster_id INTEGER,
+    detection_id INTEGER,
+    class_id INTEGER REFERENCES part_class(id),
+    n_items INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS model_version (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_id INTEGER REFERENCES model_version(id),

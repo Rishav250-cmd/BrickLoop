@@ -124,6 +124,7 @@ datasets:
 hidden_class: long_friction_pin_3L
 device: mps                        # mps (Apple Silicon), cuda, or cpu
 novelty_threshold: 0.73
+suggest_threshold: 0.60
 keyframe_step: 6
 blur_threshold: 0.47
 ```

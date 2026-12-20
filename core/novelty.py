@@ -208,12 +208,23 @@ class NoveltyDetector:
             (frame_id, embedding_idx),
         ).fetchone()
         if existing:
+            vector = np.asarray(proposal["embedding"], dtype=np.float32)
+            connection.execute(
+                "INSERT OR REPLACE INTO detection_embedding(detection_id, dimension, vector) VALUES (?, ?, ?)",
+                (existing["id"], vector.size, vector.tobytes()),
+            )
+            connection.commit()
             return int(existing["id"])
         cursor = connection.execute(
             """INSERT INTO detection(frame_id, track_id, class_id, confidence, bbox, polygon,
                embedding_idx, model_version, source) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'model')""",
             (frame_id, proposal.get("track_id"), proposal["confidence"], json.dumps(proposal["bbox"]),
              json.dumps(proposal.get("polygon")), embedding_idx, self.inference.model_version_id),
+        )
+        vector = np.asarray(proposal["embedding"], dtype=np.float32)
+        connection.execute(
+            "INSERT OR REPLACE INTO detection_embedding(detection_id, dimension, vector) VALUES (?, ?, ?)",
+            (cursor.lastrowid, vector.size, vector.tobytes()),
         )
         connection.commit()
         return int(cursor.lastrowid)
@@ -240,23 +251,24 @@ class NoveltyDetector:
         connection.commit()
 
     def _merge_state_clusters(self) -> None:
-        active = [c for c in self.state["clusters"] if c.get("status") != "ignored"]
+        active = [c for c in self.state["clusters"] if c.get("status") not in {"ignored", "labelled"}]
+        terminal = [c for c in self.state["clusters"] if c.get("status") in {"ignored", "labelled"}]
         merged = self.merge_clusters(active, similarity_threshold=0.8)
-        if len(merged) == len(self.state["clusters"]):
-            self.state["clusters"] = merged + [c for c in self.state["clusters"] if c.get("status") == "ignored"]
+        if len(merged) == len(active):
+            self.state["clusters"] = merged + terminal
             return
         for cluster in merged:
             cluster["status"] = self._cluster_status(cluster)
         if self.persist:
             active_ids = {c.get("id") for c in merged}
-            removed_ids = {c.get("id") for c in self.state["clusters"] if c.get("status") != "ignored"} - active_ids
+            removed_ids = {c.get("id") for c in active} - active_ids
             for removed_id in removed_ids:
                 if removed_id is not None:
                     self.inference.connection.execute("DELETE FROM novel_cluster WHERE id=?", (removed_id,))
             self.inference.connection.commit()
             for cluster in merged:
                 self._upsert_cluster(cluster)
-        self.state["clusters"] = merged + [c for c in self.state["clusters"] if c.get("status") == "ignored"]
+        self.state["clusters"] = merged + terminal
 
     def _save_state(self) -> None:
         if self.persist:
