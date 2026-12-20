@@ -17,7 +17,7 @@ class PrototypeMemory:
         self.dimension = dimension
         self.embeddings = np.empty((0, dimension), dtype=np.float32)
         self.class_ids: list[int | str] = []
-        self.ignore_dimension = dimension + 24
+        self.ignore_dimension = dimension + 128
         self.ignored = np.empty((0, self.ignore_dimension), dtype=np.float32)
         # On macOS, FAISS and PyTorch MPS can load competing libomp runtimes in
         # one process. Use the equivalent exact NumPy cosine search there.
@@ -83,7 +83,7 @@ class PrototypeMemory:
     def add_ignore(self, embedding) -> None:
         raw = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
         if raw.shape[1] == self.dimension:
-            raw = np.pad(raw, ((0, 0), (0, 24)))
+            raw = np.pad(raw, ((0, 0), (0, 128)))
         if raw.shape[1] != self.ignore_dimension:
             raise ValueError(f"Expected ignore embedding dimension {self.ignore_dimension}, got {raw.shape[1]}")
         vector = raw / np.maximum(np.linalg.norm(raw, axis=1, keepdims=True), 1e-12)
@@ -96,7 +96,7 @@ class PrototypeMemory:
             return False
         raw = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
         if raw.shape[1] == self.dimension:
-            raw = np.pad(raw, ((0, 0), (0, 24)))
+            raw = np.pad(raw, ((0, 0), (0, 128)))
         vector = raw / np.maximum(np.linalg.norm(raw, axis=1, keepdims=True), 1e-12)
         if self._faiss is not None:
             similarity = float(self._ignore_index.search(np.ascontiguousarray(vector), 1)[0][0, 0])
@@ -156,8 +156,8 @@ class PrototypeMemory:
             memory = cls(int(data["dimension"]))
             memory.embeddings = np.asarray(data["embeddings"], dtype=np.float32)
             memory.ignored = np.asarray(data["ignored"], dtype=np.float32)
-            if memory.ignored.shape[1] == memory.dimension:
-                memory.ignored = np.pad(memory.ignored, ((0, 0), (0, 24)))
+            if memory.ignored.shape[1] < memory.ignore_dimension:
+                memory.ignored = np.pad(memory.ignored, ((0, 0), (0, memory.ignore_dimension-memory.ignored.shape[1])))
             memory.class_ids = []
             for value in data["labels"].tolist():
                 kind, label = value.split(":", 1)

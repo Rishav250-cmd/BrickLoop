@@ -416,10 +416,29 @@ def _render_review(connection, config, video, model_version, model_name, memory)
 
 
 def _render_classes(connection):
-    rows = connection.execute(
-        "SELECT id,name,colour,status,n_verified,precision,recall,created_at FROM part_class ORDER BY id"
-    ).fetchall()
-    st.dataframe([dict(row) for row in rows], width="stretch", hide_index=True)
+    rows = connection.execute("""SELECT id,name,colour,status,n_verified,precision,recall
+                               FROM part_class ORDER BY name""").fetchall()
+    triggers=sorted(int(x) for x in load_config().get("retrain_triggers",[10,25,50,100,200,400]))
+    display=[]
+    for row in rows:
+        verified=int(row["n_verified"])
+        next_trigger=next((x for x in triggers if x>verified),"—")
+        display.append({"Class":row["name"],"Status":row["status"],"Colour":row["colour"],
+                        "Verified":verified,"Next trigger":next_trigger,
+                        "Precision":row["precision"],"Recall":row["recall"],
+                        "Gate progress":min(1.0,verified/30)})
+    badge={"UNKNOWN":"#64748b","LABELLED":"#2563eb","LEARNING":"#16a34a","CANDIDATE":"#d97706","AUTO":"#7c3aed"}
+    table=["<table style='width:100%;border-collapse:collapse'><tr><th>Class</th><th>Status</th><th>Verified</th><th>Next trigger</th><th>Precision</th><th>Recall</th><th>Progress to 30</th></tr>"]
+    for row in display:
+        pct=round(100*row["Gate progress"])
+        table.append(f"<tr><td>{row['Class']}</td><td><span style='background:{badge[row['Status']]};color:white;padding:3px 9px;border-radius:10px'>{row['Status']}</span></td><td>{row['Verified']}</td><td>{row['Next trigger']}</td><td>{row['Precision'] if row['Precision'] is not None else '—'}</td><td>{row['Recall'] if row['Recall'] is not None else '—'}</td><td><progress value='{pct}' max='100'></progress> {pct}%</td></tr>")
+    table.append("</table>")
+    st.markdown("".join(table),unsafe_allow_html=True)
+    pending=connection.execute("""SELECT c.name,p.n_verified,p.trigger,p.time FROM pending_retrain p
+                                 JOIN part_class c ON c.id=p.class_id ORDER BY p.id DESC""").fetchall()
+    st.subheader("Pending retrains")
+    if pending: st.dataframe([dict(row) for row in pending],width="stretch",hide_index=True)
+    else: st.caption("No pending retrain triggers.")
 
 
 def main():

@@ -162,10 +162,43 @@ NEW PART FOUND: cluster 1 at frame 12
 
 ---
 
+## Day 2 - how to run
+
+```bash
+# Start the dashboard (M0 is the default model)
+streamlit run app/dashboard.py
+
+# Simulate a GT-guided user in an isolated data/sim copy
+python scripts/simulate_user.py --video ezyZip-2 --reset
+python scripts/simulate_user.py --video ezyZip --reset
+
+# Plot cumulative clicks and class-status intervals
+python scripts/plot_clicks.py --video ezyZip-2
+python scripts/plot_clicks.py --video ezyZip
+```
+
+The simulation writes `data/sim/<video>_timeline.csv` and
+`data/sim/<video>_summary.json`. `--reset` recreates that video's simulation
+database and prototype copy without changing the dashboard database.
+
+## Known limitations
+
+Novelty results on the current M0 / FastSAM setup:
+
+| Video | False questions after ignore simulation | Recall | First found frame |
+|---|---:|---:|---:|
+| ezyZip | 34 | 0.646 | 0 |
+| ezyZip-2 | 7 | 0.926 | 0 |
+| ezyZip-3 | 9 | 0.500 | 0 |
+
+Video 1 still produces false questions around hand movement and blur bursts.
+Recall also remains low on video 3, so the results are not a deployment-quality
+novelty measure.
+
 ## Roadmap
 
 - [x] **Day 1: Core backend.** SQLite schema, inference + tracking + cache, DINOv2 embeddings, prototype memory, novelty detection, replay script
-- [ ] **Day 2: Dashboard.** Streamlit live view, new-parts inbox (*Label it / Not a part / Later*), review & correct, "confirm all in frame", bulk-fix similar, class manager, click counter
+- [x] **Day 2: Dashboard.** Streamlit live view, new-parts inbox (*Label it / Not a part / Later*), review & correct, "confirm all in frame", bulk-fix similar, class manager, click counter, GT-guided click simulation
 - [ ] **Day 3: Learning loop.** Dataset builder with replay, background retraining, promotion gate, demotion, end-to-end demo, click-cost chart
 
 ## Day 1 - how to run
