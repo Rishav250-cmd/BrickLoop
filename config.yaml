@@ -17,6 +17,7 @@ keyframe_step: 6
 blur_threshold: 0.47
 known_conf: 0.5
 proposal_conf: 0.05
+proposal_sources: [model, fastsam, blobs]
 db_path: data/hitl.db
 cache_dir: data/cache
 prototypes_dir: data/prototypes

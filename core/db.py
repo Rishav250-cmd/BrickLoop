@@ -132,9 +132,10 @@ def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
         db_path = load_config()["db_path"]
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
+    connection = sqlite3.connect(path, check_same_thread=False)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA journal_mode=WAL")
     return connection
 
 

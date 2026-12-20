@@ -129,14 +129,19 @@ def ignore_cluster(connection: sqlite3.Connection, cluster_id: int, video: str, 
         member_ids = [int(value) for value in json.loads(cluster["example_detection_ids"] or "[]")]
     _, vectors = _member_vectors(connection, member_ids, state.get("mean_embedding"))
     memory = PrototypeMemory.load(config["prototypes_dir"])
-    for vector in vectors:
+    ignored_vectors = [np.asarray(value, dtype=np.float32) for value in state.get("member_embeddings", [])]
+    if not ignored_vectors and state.get("mean_embedding") is not None:
+        ignored_vectors = [np.asarray(state["mean_embedding"], dtype=np.float32)]
+    if not ignored_vectors:
+        ignored_vectors = vectors
+    for vector in ignored_vectors:
         memory.add_ignore(vector)
     memory.save(config["prototypes_dir"])
     connection.execute("UPDATE novel_cluster SET status='ignored' WHERE id=?", (cluster_id,))
     connection.commit()
     _set_cluster_state_status(cluster_id, video, config["cache_dir"], "ignored")
     log_event(connection, "not_a_part", cluster_id=cluster_id, n_items=len(member_ids))
-    return {"n_items": len(member_ids), "prototypes_ignored": len(vectors)}
+    return {"n_items": len(member_ids), "prototypes_ignored": len(ignored_vectors)}
 
 
 def defer_cluster(connection: sqlite3.Connection, cluster_id: int, n_items: int) -> None:

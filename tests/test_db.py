@@ -21,5 +21,6 @@ def test_database_schema_and_seed(tmp_path):
         model = connection.execute("SELECT * FROM model_version").fetchone()
         assert model["id"] == 1
         assert model["weights_path"].endswith("data/weights/best.pt")
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     finally:
         connection.close()

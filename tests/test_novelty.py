@@ -40,7 +40,8 @@ def test_nearby_embedding_clusters_merge():
 def test_cluster_surfacing_requires_members_and_distinct_keyframes():
     detector = object.__new__(NoveltyDetector)
     detector.config = {"min_cluster_members": 3, "min_cluster_keyframes": 2}
-    cluster = {"status": "pending", "n_members": 3, "frame_indices": [6]}
+    cluster = {"status": "pending", "n_members": 3, "frame_indices": [6],
+               "member_embeddings": [[1, 0], [1, 0], [1, 0]]}
     assert detector._cluster_status(cluster) == "pending"
     cluster["frame_indices"] = [6, 12]
     assert detector._cluster_status(cluster) == "asked"

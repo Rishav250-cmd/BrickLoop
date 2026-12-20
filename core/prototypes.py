@@ -17,7 +17,8 @@ class PrototypeMemory:
         self.dimension = dimension
         self.embeddings = np.empty((0, dimension), dtype=np.float32)
         self.class_ids: list[int | str] = []
-        self.ignored = np.empty((0, dimension), dtype=np.float32)
+        self.ignore_dimension = dimension + 24
+        self.ignored = np.empty((0, self.ignore_dimension), dtype=np.float32)
         # On macOS, FAISS and PyTorch MPS can load competing libomp runtimes in
         # one process. Use the equivalent exact NumPy cosine search there.
         try:
@@ -27,7 +28,7 @@ class PrototypeMemory:
 
             self._faiss = faiss
             self._index = faiss.IndexFlatIP(dimension)
-            self._ignore_index = faiss.IndexFlatIP(dimension)
+            self._ignore_index = faiss.IndexFlatIP(self.ignore_dimension)
         except ImportError:
             self._faiss = None
             self._index = None
@@ -45,7 +46,7 @@ class PrototypeMemory:
             self._index = self._faiss.IndexFlatIP(self.dimension)
             if len(self.embeddings):
                 self._index.add(np.ascontiguousarray(self.embeddings))
-            self._ignore_index = self._faiss.IndexFlatIP(self.dimension)
+            self._ignore_index = self._faiss.IndexFlatIP(self.ignore_dimension)
             if len(self.ignored):
                 self._ignore_index.add(np.ascontiguousarray(self.ignored))
 
@@ -80,7 +81,12 @@ class PrototypeMemory:
         return self.query(embedding, k=1)[1]
 
     def add_ignore(self, embedding) -> None:
-        vector = self._vector(embedding)
+        raw = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
+        if raw.shape[1] == self.dimension:
+            raw = np.pad(raw, ((0, 0), (0, 24)))
+        if raw.shape[1] != self.ignore_dimension:
+            raise ValueError(f"Expected ignore embedding dimension {self.ignore_dimension}, got {raw.shape[1]}")
+        vector = raw / np.maximum(np.linalg.norm(raw, axis=1, keepdims=True), 1e-12)
         self.ignored = np.concatenate((self.ignored, vector), axis=0)
         if self._faiss is not None:
             self._ignore_index.add(np.ascontiguousarray(vector))
@@ -88,7 +94,10 @@ class PrototypeMemory:
     def is_ignored(self, embedding, thr: float = 0.8) -> bool:
         if not len(self.ignored):
             return False
-        vector = self._vector(embedding)
+        raw = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
+        if raw.shape[1] == self.dimension:
+            raw = np.pad(raw, ((0, 0), (0, 24)))
+        vector = raw / np.maximum(np.linalg.norm(raw, axis=1, keepdims=True), 1e-12)
         if self._faiss is not None:
             similarity = float(self._ignore_index.search(np.ascontiguousarray(vector), 1)[0][0, 0])
         else:
@@ -126,6 +135,8 @@ class PrototypeMemory:
             memory = cls(int(data["dimension"]))
             memory.embeddings = np.asarray(data["embeddings"], dtype=np.float32)
             memory.ignored = np.asarray(data["ignored"], dtype=np.float32)
+            if memory.ignored.shape[1] == memory.dimension:
+                memory.ignored = np.pad(memory.ignored, ((0, 0), (0, 24)))
             memory.class_ids = []
             for value in data["labels"].tolist():
                 kind, label = value.split(":", 1)

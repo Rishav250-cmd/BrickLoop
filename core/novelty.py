@@ -38,6 +38,8 @@ class NoveltyDetector:
         if self.config.get("use_sam", False):
             raise RuntimeError("SAM 2 is optional and not installed; set use_sam: false")
         self.state_path = Path(state_dir or self.config["cache_dir"]) / video / "novel_clusters.json"
+        self.proposal_dir = self.state_path.parent / "proposals" / Path(inference.weights_path).stem
+        self._fastsam = None
         self.state = {"next_track_id": 1, "previous": [], "clusters": []}
         if persist and self.state_path.exists():
             self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -79,7 +81,15 @@ class NoveltyDetector:
             return cluster["status"]
         enough_members = int(cluster.get("n_members", 0)) >= int(self.config["min_cluster_members"])
         enough_frames = len(set(cluster.get("frame_indices", []))) >= int(self.config["min_cluster_keyframes"])
-        return "asked" if enough_members and enough_frames else "pending"
+        vectors = np.asarray(cluster.get("member_embeddings", []), dtype=np.float32)
+        if len(vectors) >= 2:
+            vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+            n = len(vectors)
+            coherence = float((np.square(vectors.sum(axis=0)).sum() - n) / (n * (n - 1)))
+        else:
+            coherence = 0.0
+        cluster["mean_pairwise_similarity"] = coherence
+        return "asked" if enough_members and enough_frames and coherence >= 0.75 else "pending"
 
     @staticmethod
     def filter_proposals(proposals: list[dict], known: list[dict], image_shape,
@@ -135,44 +145,183 @@ class NoveltyDetector:
                 match["examples"] = (match.get("examples", []) + cluster.get("examples", []))[:6]
                 match["member_ids"] = sorted(set(match.get("member_ids", [])) | set(cluster.get("member_ids", [])))
                 match["frame_indices"] = sorted(set(match.get("frame_indices", [])) | set(cluster.get("frame_indices", [])))
+                match["member_embeddings"] = match.get("member_embeddings", []) + cluster.get("member_embeddings", [])
                 match["n_members"] = len(match["member_ids"]) if match["member_ids"] else old_n + new_n
                 match["status"] = "asked" if "asked" in (match.get("status"), cluster.get("status")) else "pending"
         return merged
 
     def _proposal_cache_path(self, frame_idx: int) -> Path:
-        return self.state_path.parent / f"proposals_{frame_idx}.npz"
+        return self.proposal_dir / f"{frame_idx}.npz"
+
+    @staticmethod
+    def _known_containment(proposal: dict, known: list[dict], image_shape, confidence: float) -> bool:
+        px1, py1, px2, py2 = map(int, proposal["bbox"])
+        ph, pw = image_shape[:2]
+        px1, py1, px2, py2 = max(px1, 0), max(py1, 0), min(px2, pw), min(py2, ph)
+        if px2 <= px1 or py2 <= py1: return False
+        polygon = proposal.get("polygon")
+        pmask = np.zeros((py2 - py1, px2 - px1), np.uint8)
+        if polygon is not None:
+            pts = np.asarray(polygon, dtype=np.int32) - np.array([px1, py1])
+            cv2.fillPoly(pmask, [pts], 1)
+        else:
+            pmask[:] = 1
+        parea = int(pmask.sum())
+        if parea == 0: return False
+        for detection in known:
+            if detection.get("class_id") is None or float(detection.get("confidence", 0)) < confidence:
+                continue
+            kbox = detection.get("bbox")
+            if not kbox or box_iou(proposal["bbox"], kbox) <= 0: continue
+            kmask = np.zeros_like(pmask)
+            kpoly = detection.get("polygon")
+            if kpoly is not None and len(kpoly):
+                points = np.asarray(kpoly, dtype=np.int32).reshape(-1, 2) - np.array([px1, py1])
+                cv2.fillPoly(kmask, [points], 1)
+            else:
+                x1,y1,x2,y2=map(int,kbox)
+                x1,y1,x2,y2=max(px1,x1)-px1,max(py1,y1)-py1,min(px2,x2)-px1,min(py2,y2)-py1
+                if x2>x1 and y2>y1: kmask[y1:y2,x1:x2]=1
+            if int(np.logical_and(pmask, kmask).sum()) / parea >= 0.6:
+                return True
+        return False
+
+    @staticmethod
+    def _combined_feature(image: np.ndarray, proposal: dict, dino: np.ndarray) -> np.ndarray:
+        h, w = image.shape[:2]
+        mask = np.zeros((h, w), np.uint8)
+        polygon = proposal.get("polygon")
+        if polygon is not None and len(polygon) >= 3:
+            cv2.fillPoly(mask, [np.asarray(polygon, dtype=np.int32)], 255)
+        else:
+            x1,y1,x2,y2=map(int,proposal["bbox"]); mask[max(0,y1):min(h,y2),max(0,x1):min(w,x2)]=255
+        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], mask, [16, 8], [0, 180, 0, 256]).reshape(-1).astype(np.float32)
+        hist /= max(float(hist.sum()), 1e-12)
+        hist = hist / max(float(np.linalg.norm(hist)), 1e-12)
+        dino = np.asarray(dino, dtype=np.float32).reshape(-1)
+        dino /= max(float(np.linalg.norm(dino)), 1e-12)
+        combined = np.concatenate((0.7 * dino, 0.3 * hist))
+        return combined / max(float(np.linalg.norm(combined)), 1e-12)
+
+    @staticmethod
+    def _polygon_proposal(polygon, confidence=1.0):
+        points = np.asarray(polygon, dtype=np.float32).reshape(-1, 2)
+        if len(points) < 3:
+            return None
+        x1, y1 = points.min(axis=0)
+        x2, y2 = points.max(axis=0)
+        return {"bbox": [float(x1), float(y1), float(x2), float(y2)],
+                "polygon": points.tolist(), "confidence": float(confidence)}
+
+    def _blob_proposals(self, image: np.ndarray, known: list[dict]) -> list[dict]:
+        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+        mask = ((hsv[:, :, 1] > 120) & (hsv[:, :, 2] > 60)).astype(np.uint8)
+        h, w = mask.shape
+        mask[:int(h * .04)] = mask[int(h * .96):] = 0
+        mask[:, :int(w * .04)] = mask[:, int(w * .96):] = 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        proposals = []
+        for idx in range(1, count):
+            x, y, bw, bh, area = map(int, stats[idx])
+            if not 300 <= area <= 15000:
+                continue
+            aspect = max(bw, bh) / max(min(bw, bh), 1)
+            if aspect < 1.1 or aspect > 4.0:
+                continue
+            component = (labels[y:y + bh, x:x + bw] == idx).astype(np.uint8) * 255
+            contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            contour = max(contours, key=cv2.contourArea)
+            solidity = cv2.contourArea(contour) / max(bw * bh, 1)
+            if not 0.35 <= solidity <= 0.95:
+                continue
+            contour = contour + np.array([[[x, y]]], dtype=np.int32)
+            proposal = self._polygon_proposal(cv2.approxPolyDP(contour, 2, True))
+            if proposal and not any(d.get("class_id") is not None
+                                    and float(d.get("confidence", 0)) >= float(self.config["known_conf"])
+                                    and box_iou(proposal["bbox"], d["bbox"]) > 0.3 for d in known):
+                proposals.append(proposal)
+        return proposals
+
+    def _fastsam_proposals(self, frame: dict, image_shape) -> list[dict]:
+        if self._fastsam is None:
+            from ultralytics import FastSAM
+            self._fastsam = FastSAM("FastSAM-s.pt")
+        result = self._fastsam(frame["image_path"], device=self.inference.device, retina_masks=True,
+                               imgsz=1024, conf=0.4, iou=0.9, verbose=False)[0]
+        proposals = []
+        if result.masks is None or result.masks.xy is None:
+            return proposals
+        frame_area = int(image_shape[0]) * int(image_shape[1])
+        for polygon in result.masks.xy:
+            proposal = self._polygon_proposal(polygon)
+            if proposal is None:
+                continue
+            x1, y1, x2, y2 = proposal["bbox"]
+            area = max(0, x2 - x1) * max(0, y2 - y1)
+            aspect = max(x2 - x1, y2 - y1) / max(min(x2 - x1, y2 - y1), 1)
+            polygon_area = abs(float(cv2.contourArea(np.asarray(proposal["polygon"], dtype=np.float32))))
+            solidity = polygon_area / max(area, 1)
+            if (150 <= area <= frame_area * 0.05 and 1.1 <= aspect <= 4.0
+                    and 0.35 <= solidity <= 0.95):
+                proposals.append(proposal)
+        return proposals
 
     def _propose(self, frame: dict, image: np.ndarray) -> list[dict]:
         path = self._proposal_cache_path(frame["frame_idx"])
+        sources = self.config.get("proposal_sources", ["model"])
         if path.exists():
             try:
                 with np.load(path, allow_pickle=False) as data:
-                    if str(data["weights_path"]) == self.inference.weights_path:
+                    if (str(data["weights_path"]) == self.inference.weights_path
+                            and str(data["sources"]) == ",".join(sources)
+                            and str(data["proposal_version"]) == "shape-gate-2"):
                         boxes = data["boxes"].astype(np.float32)
                         polygons = [json.loads(str(v)) if str(v) else None for v in data["polygons"]]
-                        return [{"bbox": box.tolist(), "polygon": polygons[i],
+                        self.last_proposal_counts = json.loads(str(data["counts"]))
+                        self.last_source_proposals = json.loads(str(data["source_proposals"]))
+                        cached_sources = data["proposal_sources_final"].tolist()
+                        return [{"bbox": box.tolist(), "polygon": polygons[i], "source": cached_sources[i],
                                  "confidence": float(data["confidences"][i])}
                                 for i, box in enumerate(boxes)]
             except (OSError, KeyError, ValueError):
                 pass
-        predictions = self.inference.model.predict(
-            source=frame["image_path"], conf=float(self.config["proposal_conf"]),
-            agnostic_nms=True, device=self.inference.device, verbose=False,
-        )
-        result = predictions[0]
-        proposals = []
-        if result.boxes is not None and len(result.boxes):
-            boxes = result.boxes.xyxy.detach().cpu().numpy().astype(np.float32)
-            confidences = result.boxes.conf.detach().cpu().numpy().astype(np.float32)
-            polygons = None
-            if getattr(result, "masks", None) is not None and result.masks.xy is not None:
-                polygons = [np.asarray(poly, dtype=np.float32) for poly in result.masks.xy]
-            for idx, (box, confidence) in enumerate(zip(boxes, confidences)):
-                polygon = polygons[idx].reshape(-1, 2).tolist() if polygons is not None and idx < len(polygons) else None
-                proposals.append({"bbox": box.tolist(), "polygon": polygon, "confidence": float(confidence)})
+        by_source = {source: [] for source in sources}
+        if "model" in by_source:
+            result = self.inference.model.predict(source=frame["image_path"],
+                conf=float(self.config["proposal_conf"]), agnostic_nms=True,
+                device=self.inference.device, verbose=False)[0]
+            if result.boxes is not None and len(result.boxes):
+                boxes = result.boxes.xyxy.detach().cpu().numpy().astype(np.float32)
+                confidence = result.boxes.conf.detach().cpu().numpy().astype(np.float32)
+                polygons = result.masks.xy if getattr(result, "masks", None) is not None else None
+                for idx, (box, conf) in enumerate(zip(boxes, confidence)):
+                    polygon = np.asarray(polygons[idx], dtype=np.float32) if polygons is not None and idx < len(polygons) else None
+                    by_source["model"].append({"bbox": box.tolist(), "polygon": polygon.tolist() if polygon is not None else None,
+                                               "confidence": float(conf)})
+        if "blobs" in by_source:
+            by_source["blobs"] = self._blob_proposals(image, getattr(self, "_known_for_proposals", []))
+        if "fastsam" in by_source:
+            by_source["fastsam"] = self._fastsam_proposals(frame, image.shape)
+        self.last_proposal_counts = {source: len(items) for source, items in by_source.items()}
+        self.last_source_proposals = by_source
+        self.last_source_proposals = by_source
+        proposals = [dict(item, source=source) for source, items in by_source.items() for item in items]
+        kept = []
+        for proposal in sorted(proposals, key=lambda item: item["confidence"], reverse=True):
+            if all(box_iou(proposal["bbox"], prior["bbox"]) <= 0.5 for prior in kept):
+                kept.append(proposal)
+        proposals = kept
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
-            path, weights_path=self.inference.weights_path,
+            path, weights_path=self.inference.weights_path, sources=",".join(sources),
+            proposal_version="shape-gate-2", counts=json.dumps(self.last_proposal_counts),
+            source_proposals=json.dumps(by_source, default=lambda value: np.asarray(value).tolist()),
+            proposal_sources_final=np.asarray([p.get("source", "unknown") for p in proposals], dtype=str),
             boxes=np.asarray([p["bbox"] for p in proposals], dtype=np.float32).reshape(-1, 4),
             polygons=np.asarray([json.dumps(p["polygon"]) if p["polygon"] is not None else "" for p in proposals], dtype=str),
             confidences=np.asarray([p["confidence"] for p in proposals], dtype=np.float32),
@@ -302,13 +451,29 @@ class NoveltyDetector:
             return {"proposals": [], "novel": [], "clusters": self.state["clusters"],
                     "skip_reason": "unreadable", "known_count": known_count}
         image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        self._known_for_proposals = known_detections
         proposals = self._propose(frame, image)
+        source_proposals = getattr(self, "last_source_proposals", {})
+        self.last_proposals_before_filters = [dict(p, source=s) for s, items in source_proposals.items() for p in items]
+        proposal_counts = dict(getattr(self, "last_proposal_counts", {}))
+        proposal_candidates = proposals
+        removed_by_containment = []
+        proposals = []
+        for proposal in proposal_candidates:
+            if self._known_containment(proposal, known_detections, image.shape,
+                                       float(self.config["known_conf"])):
+                removed_by_containment.append(proposal)
+            else:
+                proposals.append(proposal)
+        containment_removed = len(proposal_candidates) - len(proposals)
         proposals = self.filter_proposals(proposals, known_detections, image.shape)
+        self.last_proposals_after_filters = proposals
         boxes = [p["bbox"] for p in proposals]
         polygons = [p["polygon"] for p in proposals]
         embeddings = self.inference.embedder.embed_crops(image, boxes, polygons)
         for proposal, vector in zip(proposals, embeddings):
             proposal["embedding"] = vector
+            proposal["cluster_embedding"] = self._combined_feature(image, proposal, vector)
             proposal["max_similarity"] = self.prototypes.max_similarity_to_known(vector)
         track_frame = []
         novel = []
@@ -317,23 +482,19 @@ class NoveltyDetector:
             track_id = self._assign_track(proposal, known_detections)
             proposal["track_id"] = track_id
             track_frame.append({"bbox": proposal["bbox"], "track_id": track_id})
-            is_ignored = self.prototypes.is_ignored(proposal["embedding"], thr=threshold)
+            is_ignored = self.prototypes.is_ignored(proposal["cluster_embedding"], thr=0.80)
             if proposal["max_similarity"] >= threshold or is_ignored:
                 continue
             detection_id = self._persist_detection(frame["frame_idx"], proposal_idx, proposal) if self.persist else None
             proposal["detection_id"] = detection_id
-            active_clusters = [c for c in self.state["clusters"] if c.get("status") != "ignored"]
-            cluster = next((c for c in active_clusters if track_id in c.get("track_ids", [])), None)
+            active_clusters = [c for c in self.state["clusters"] if c.get("status") not in {"ignored", "labelled"}]
+            cluster = next((candidate for candidate in active_clusters
+                            if float(np.dot(np.asarray(candidate["mean_embedding"], dtype=np.float32),
+                                            proposal["cluster_embedding"])) > 0.8), None)
             if cluster is None:
-                for candidate in active_clusters:
-                    mean = np.asarray(candidate["mean_embedding"], dtype=np.float32)
-                    if float(np.dot(mean, proposal["embedding"])) > 0.8:
-                        cluster = candidate
-                        break
-            if cluster is None:
-                cluster = {"id": None, "track_ids": [], "mean_embedding": proposal["embedding"].tolist(),
+                cluster = {"id": None, "track_ids": [], "mean_embedding": proposal["cluster_embedding"].tolist(),
                            "n_members": 0, "examples": [], "member_ids": [], "frame_indices": [],
-                           "status": "pending"}
+                           "member_embeddings": [], "status": "pending"}
                 self.state["clusters"].append(cluster)
                 if not self.persist:
                     cluster["id"] = -1 - len([c for c in self.state["clusters"]
@@ -346,9 +507,10 @@ class NoveltyDetector:
             was_surfaced = cluster.get("status") == "asked"
             cluster["track_ids"] = sorted(set(cluster.get("track_ids", [])) | {track_id})
             old_n = int(cluster["n_members"])
-            new_mean = (np.asarray(cluster["mean_embedding"], dtype=np.float32) * old_n + proposal["embedding"]) / (old_n + 1)
+            new_mean = (np.asarray(cluster["mean_embedding"], dtype=np.float32) * old_n + proposal["cluster_embedding"]) / (old_n + 1)
             new_mean /= max(float(np.linalg.norm(new_mean)), 1e-12)
             cluster["mean_embedding"] = new_mean.tolist()
+            cluster.setdefault("member_embeddings", []).append(proposal["cluster_embedding"].tolist())
             member_id = detection_id if detection_id is not None else f"{frame['frame_idx']}:{proposal_idx}"
             if member_id not in cluster["member_ids"]:
                 cluster["member_ids"].append(member_id)
@@ -373,5 +535,7 @@ class NoveltyDetector:
         surfaced = [c for c in self.state["clusters"] if c.get("status") == "asked"]
         pending = [c for c in self.state["clusters"] if c.get("status") == "pending"]
         return {"proposals": proposals, "novel": novel, "clusters": self.state["clusters"],
+                "proposal_counts": proposal_counts, "containment_removed": containment_removed,
+                "removed_by_containment": removed_by_containment,
                 "skip_reason": None, "known_count": known_count,
                 "surfaced_count": len(surfaced), "pending_count": len(pending)}

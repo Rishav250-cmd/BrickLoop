@@ -206,14 +206,19 @@ def _render_live(connection, config, video, model_version, model_name, memory, t
             current = (current + 1) % len(frames)
             st.session_state[pos_key] = current
         left, slider_col, right = st.columns([1, 8, 1])
+        if len(frames) == 1:
+            selected = 0
+        else:
+            selected = None
         if left.button("◀ Prev", key=f"prev_{pos_key}"):
             st.session_state[pos_key] = max(0, current - 1)
             st.rerun()
         if right.button("Next ▶", key=f"next_{pos_key}"):
             st.session_state[pos_key] = min(len(frames) - 1, current + 1)
             st.rerun()
-        with slider_col:
-            selected = st.slider("Key frame", 0, len(frames) - 1, key=pos_key)
+        if len(frames) > 1:
+            with slider_col:
+                selected = st.slider("Key frame", 0, len(frames) - 1, key=pos_key)
         st.caption(f"Novelty threshold {threshold:.2f} · Few-shot suggestion threshold "
                    f"{config['suggest_threshold']:.2f}")
         frame = frames[selected]
