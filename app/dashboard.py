@@ -356,7 +356,7 @@ def main():
         st.header("Replay")
         video_names = [Path(dataset).name for dataset in config["datasets"]]
         video = st.selectbox("Video", video_names)
-        model_name = st.selectbox("Model", ["m0", "best"], index=1)
+        model_name = st.selectbox("Model", ["m0", "best"], index=0)
         threshold = st.slider("Novelty threshold", 0.0, 1.0,
                               float(config["novelty_threshold"]), 0.01)
         clicks = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
