@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS detection (
     embedding_idx INTEGER,
     model_version INTEGER REFERENCES model_version(id),
     source TEXT NOT NULL CHECK (source IN ('model','few-shot','human'))
+    ,deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1))
 );
 CREATE TABLE IF NOT EXISTS label (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS label (
     polygon TEXT,
     verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0,1)),
     user TEXT,
+    hard_example INTEGER NOT NULL DEFAULT 0 CHECK (hard_example IN (0,1)),
     time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS correction (
@@ -91,6 +93,14 @@ CREATE TABLE IF NOT EXISTS events (
     detection_id INTEGER,
     class_id INTEGER REFERENCES part_class(id),
     n_items INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS pending_retrain (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    class_id INTEGER NOT NULL REFERENCES part_class(id),
+    n_verified INTEGER NOT NULL,
+    trigger INTEGER NOT NULL,
+    time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(class_id, trigger)
 );
 CREATE TABLE IF NOT EXISTS model_version (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -144,6 +154,15 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
     config = load_config()
     connection = connect(db_path or config["db_path"])
     connection.executescript(SCHEMA)
+    label_columns = {row[1] for row in connection.execute("PRAGMA table_info(label)")}
+    if "hard_example" not in label_columns:
+        connection.execute("ALTER TABLE label ADD COLUMN hard_example INTEGER NOT NULL DEFAULT 0")
+    detection_columns={row[1] for row in connection.execute("PRAGMA table_info(detection)")}
+    if "deleted" not in detection_columns:
+        connection.execute("ALTER TABLE detection ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+    correction_columns = {row[1] for row in connection.execute("PRAGMA table_info(correction)")}
+    if "undone" not in correction_columns:
+        connection.execute("ALTER TABLE correction ADD COLUMN undone INTEGER NOT NULL DEFAULT 0")
     _ensure_pending_clusters(connection)
     for name, colour in KNOWN_CLASSES.items():
         connection.execute(

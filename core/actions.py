@@ -102,7 +102,14 @@ def label_cluster(connection: sqlite3.Connection, cluster_id: int, video: str, *
                 (detection_id, class_id, row["polygon"], user),
             )
             n_items += 1
-    connection.execute("UPDATE part_class SET n_verified=n_verified+? WHERE id=?", (n_items, class_id))
+    verified = connection.execute("SELECT COUNT(*) FROM label WHERE class_id=? AND verified=1",(class_id,)).fetchone()[0]
+    class_row=connection.execute("SELECT status FROM part_class WHERE id=?",(class_id,)).fetchone()
+    status="LEARNING" if class_row and class_row["status"]=="LABELLED" and verified>=10 else class_row["status"]
+    connection.execute("UPDATE part_class SET n_verified=?,status=? WHERE id=?", (verified,status,class_id))
+    for trigger in sorted(int(x) for x in config.get("retrain_triggers",[10,25,50,100,200,400])):
+        if verified>=trigger:
+            connection.execute("INSERT OR IGNORE INTO pending_retrain(class_id,n_verified,trigger) VALUES (?,?,?)",
+                               (class_id,verified,trigger))
     connection.execute("UPDATE novel_cluster SET status='labelled' WHERE id=?", (cluster_id,))
     connection.commit()
     _set_cluster_state_status(cluster_id, video, config["cache_dir"], "labelled")

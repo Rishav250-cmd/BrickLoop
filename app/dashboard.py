@@ -17,6 +17,8 @@ import streamlit as st
 from PIL import Image, ImageDraw
 
 from core.actions import defer_cluster, ignore_cluster, label_cluster
+from core.corrections import (confirm_detection, correct_detection, fix_similar, mark_missed,
+                              similar_detections, undo_last_correction)
 from core.config import load_config
 from core.db import init_db
 from core.prototypes import PrototypeMemory
@@ -60,7 +62,7 @@ def _detections(connection: sqlite3.Connection, frame_id: int, model_version: in
     return connection.execute(
         """SELECT d.*, c.name AS class_name, c.status AS class_status, c.colour AS class_colour
            FROM detection d LEFT JOIN part_class c ON c.id=d.class_id
-           WHERE d.frame_id=? AND d.model_version=? ORDER BY d.embedding_idx, d.id""",
+           WHERE d.frame_id=? AND d.model_version=? AND d.deleted=0 ORDER BY d.embedding_idx, d.id""",
         (frame_id, model_version),
     ).fetchall()
 
@@ -321,7 +323,78 @@ def _render_inbox(connection, config, video):
                 st.rerun()
 
 
-def _render_review(connection):
+def _render_review(connection, config, video, model_version, model_name, memory):
+    frames = _frames(connection, video, model_version) if model_version >= 0 else []
+    if frames:
+        pos_key=f"frame_pos_{video}_{model_name}"
+        pos=min(int(st.session_state.get(pos_key,0)),len(frames)-1)
+        frame=frames[pos]
+        st.subheader(f"Current frame · {video} · {frame['frame_idx']}")
+        detections=_detections(connection,frame["id"],model_version)
+        class_rows=connection.execute("SELECT id,name FROM part_class ORDER BY name").fetchall()
+        class_ids=[int(r["id"]) for r in class_rows]; class_labels={int(r["id"]):r["name"] for r in class_rows}
+        suggestions={}
+        for d in detections:
+            if d["class_id"] is None or d["confidence"] < config["known_conf"]:
+                vector=_embedding(connection,d,video,frame["frame_idx"],config)
+                if vector is not None:
+                    suggestions[int(d["id"])]=suggest_detection(memory,vector,connection,config["suggest_threshold"])
+        candidate_ids=[did for did,s in suggestions.items() if s]
+        if st.button(f"Confirm all in this frame ({len(candidate_ids)})",disabled=not candidate_ids,key=f"confirm_all_{frame['id']}"):
+            for did in candidate_ids: confirm_detection(connection,did,suggestions[did]["class_id"],config=config,log=False)
+            from core.events import log_event
+            log_event(connection,"confirm_all",class_id=suggestions[candidate_ids[0]]["class_id"] if candidate_ids else None,
+                      n_items=len(candidate_ids))
+            st.success(f"Confirmed {len(candidate_ids)} suggestions."); st.rerun()
+        for d in detections:
+            did=int(d["id"]); suggestion=suggestions.get(did)
+            shown=(suggestion["class_name"] if suggestion else d["class_name"]) or "Unknown"
+            conf=(suggestion["similarity"] if suggestion else d["confidence"])
+            source="few-shot" if suggestion else d["source"]
+            label_row=connection.execute("SELECT verified FROM label WHERE detection_id=? ORDER BY id DESC LIMIT 1",(did,)).fetchone()
+            crop=_crop(frame["image_path"],d["bbox"])
+            cols=st.columns([1,3,2,2,2,2,2,2])
+            if crop is not None: cols[0].image(crop,width=72)
+            cols[1].markdown(f"**{did} · {shown}**")
+            cols[2].write(f"{conf:.2f}")
+            cols[3].write(source)
+            cols[4].write("yes" if label_row and label_row["verified"] else "no")
+            choice=cols[5].selectbox("Class",class_ids,format_func=lambda cid:class_labels[cid],key=f"revclass_{did}",label_visibility="collapsed")
+            if cols[6].button("Confirm",key=f"confirm_{did}"):
+                confirm_detection(connection,did,suggestion["class_id"] if suggestion else (d["class_id"] or choice),config=config); st.rerun()
+            if cols[7].button("Change",key=f"change_{did}"):
+                result=correct_detection(connection,did,kind="relabel",class_id=choice,config=config)
+                st.session_state["last_corrected_detection"]=did; st.session_state["last_corrected_class"]=choice; st.rerun()
+            a,b=st.columns([1,1])
+            if a.button("Not a part",key=f"notpart_{did}"):
+                correct_detection(connection,did,kind="not-a-part",config=config); st.rerun()
+            if b.button("Delete",key=f"delete_{did}"):
+                correct_detection(connection,did,kind="delete",config=config); st.rerun()
+        with st.expander("Mark missed part"):
+            chosen=st.selectbox("Missed part class",class_ids,format_func=lambda cid:class_labels[cid],key="missed_class")
+            x1,x2=st.columns(2); y1,y2=st.columns(2)
+            bbox=[x1.number_input("x1",min_value=0.0),y1.number_input("y1",min_value=0.0),
+                  x2.number_input("x2",min_value=0.0),y2.number_input("y2",min_value=0.0)]
+            if st.button("Save missed part"):
+                mark_missed(connection,video,int(frame["frame_idx"]),bbox,chosen,config=config); st.rerun()
+    else:
+        st.info("No cached frames for this video/model. Run replay first.")
+    if st.button("Undo last correction",key="undo_correction"):
+        if undo_last_correction(connection,config=config): st.success("Last correction undone."); st.rerun()
+    did=st.session_state.get("last_corrected_detection"); class_id=st.session_state.get("last_corrected_class")
+    if did and class_id:
+        similar=similar_detections(connection,did)
+        st.markdown(f"**Similar past detections (similarity ≥ 0.85): {len(similar)}**")
+        if st.button(f"Fix all similar ({len(similar)})",disabled=not similar):
+            fix_similar(connection,did,class_id,config=config); st.session_state.pop("last_corrected_detection",None); st.rerun()
+        st.caption(", ".join(map(str,similar)))
+    st.markdown("#### Class progress")
+    classes=connection.execute("SELECT id,name,status,n_verified FROM part_class ORDER BY name").fetchall()
+    st.dataframe([dict(row) for row in classes],width="stretch",hide_index=True)
+    pending=connection.execute("""SELECT c.name,p.n_verified,p.trigger,p.time FROM pending_retrain p
+                                 JOIN part_class c ON c.id=p.class_id ORDER BY p.id DESC LIMIT 20""").fetchall()
+    st.markdown("#### Pending retrain")
+    st.dataframe([dict(row) for row in pending],width="stretch",hide_index=True)
     st.markdown("#### Verified labels")
     labels = connection.execute(
         """SELECT l.id,l.time,l.user,l.verified,c.name,f.video,f.frame_idx,d.confidence
@@ -380,7 +453,7 @@ def main():
     with inbox_tab:
         _render_inbox(connection, config, video)
     with review_tab:
-        _render_review(connection)
+        _render_review(connection, config, video, model_version, model_name, memory)
     with classes_tab:
         _render_classes(connection)
 

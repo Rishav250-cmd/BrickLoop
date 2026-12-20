@@ -104,11 +104,32 @@ class PrototypeMemory:
             similarity = float(np.max(self.ignored @ vector[0]))
         return similarity >= thr
 
+    def remove_ignore(self, embedding, tolerance: float = 1e-5) -> bool:
+        raw = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
+        if raw.shape[1] == self.dimension: raw = np.pad(raw, ((0,0),(0,24)))
+        vector = raw / np.maximum(np.linalg.norm(raw,axis=1,keepdims=True),1e-12)
+        for index, candidate in enumerate(self.ignored):
+            if float(np.dot(candidate,vector[0])) >= 1.0-tolerance:
+                keep=np.ones(len(self.ignored),dtype=bool); keep[index]=False; self.ignored=self.ignored[keep]
+                self._rebuild(); return True
+        return False
+
     def remove_class(self, class_id: int | str) -> None:
         keep = [label != class_id for label in self.class_ids]
         self.embeddings = self.embeddings[np.asarray(keep, dtype=bool)]
         self.class_ids = [label for label in self.class_ids if label != class_id]
         self._rebuild()
+
+    def remove_embedding(self, embedding, class_id: int | str, tolerance: float = 1e-5) -> bool:
+        vector = self._vector(embedding)[0]
+        for index, (candidate, label) in enumerate(zip(self.embeddings, self.class_ids)):
+            if label == class_id and float(np.dot(candidate, vector)) >= 1.0 - tolerance:
+                keep = np.ones(len(self.embeddings), dtype=bool); keep[index] = False
+                self.embeddings = self.embeddings[keep]
+                self.class_ids.pop(index)
+                self._rebuild()
+                return True
+        return False
 
     def save(self, path: str | Path | None = None) -> Path:
         if path is None:
