@@ -73,13 +73,21 @@ def simulate(video: str,max_frames: int|None=None,reset=False):
                     member_gt=ground_truth_class_boxes(video_dir,{"image_path":row["image_path"]},names)
                     box=json.loads(row["bbox"] or "[]")
                     hidden_hits+=any(cls==hidden and box_iou(box,gt)>.5 for cls,gt in member_gt)
-                if member_rows and hidden_hits/len(member_rows)>.5:
+                if member_rows and hidden_hits/len(member_rows)>=.8:
                     label_cluster(connection,cid,video,new_class_name=hidden,config=config)
+                    terminal="labelled"
                     created=connection.execute("SELECT id FROM part_class WHERE name=?",(hidden,)).fetchone()
                     if created: class_id_by_name[hidden]=int(created["id"])
-                else: ignore_cluster(connection,cid,video,config=config)
-                handled_clusters.add(cid); memory=PrototypeMemory.load(proto_dir)
+                else:
+                    ignore_cluster(connection,cid,video,config=config); terminal="ignored"
+                for item in detector.state["clusters"]:
+                    if int(item.get("id",-1))==cid: item["status"]=terminal
+                detector._save_state()
+                handled_clusters.add(cid); memory=PrototypeMemory.load(proto_dir); detector.prototypes=memory
             suggestions=[]
+            for proposal in result.get("suggestions",[]):
+                if proposal.get("detection_id") is not None:
+                    suggestions.append((int(proposal["detection_id"]),proposal,proposal["bbox"]))
             for detection in frame["detections"]:
                 if detection.get("class_id") is not None and detection["confidence"]>=config["known_conf"]: continue
                 proposal=suggest_detection(memory,detection["embedding"],connection,config["suggest_threshold"])
@@ -96,16 +104,21 @@ def simulate(video: str,max_frames: int|None=None,reset=False):
                 log_event(connection,"confirm_all",class_id=decisions[0][1]["class_id"],n_items=len(decisions))
             else:
                 for did,suggestion,actual in decisions:
-                    if actual is None: correct_detection(connection,did,kind="not-a-part",config=config)
+                    if actual==suggestion["class_name"]:
+                        confirm_detection(connection,did,suggestion["class_id"],config=config)
+                    elif actual is None: correct_detection(connection,did,kind="not-a-part",config=config)
                     else: correct_detection(connection,did,kind="relabel",class_id=class_id_by_name[actual],config=config)
-            memory=PrototypeMemory.load(proto_dir)
+            memory=PrototypeMemory.load(proto_dir); detector.prototypes=memory
             hidden_id=class_id_by_name.get(hidden)
             verified=connection.execute("SELECT n_verified,status FROM part_class WHERE id=?",(hidden_id,)).fetchone() if hidden_id else (0,"UNKNOWN")
             clicks=connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             timeline.append({"frame":frame["frame_idx"],"clicks_so_far":clicks,"n_verified":verified[0],"class_status":verified[1]})
             for milestone in milestones:
                 if milestones[milestone] is None and verified[0]>=milestone: milestones[milestone]=frame["frame_idx"]
-        clicks_by_type={r["action"]:r["n"] for r in connection.execute("SELECT action,COUNT(*) AS n FROM events GROUP BY action")}
+        clicks_by_type={}
+        for r in connection.execute("SELECT action,COUNT(*) AS n FROM events GROUP BY action"):
+            kind="confirm" if r["action"] in {"confirm","confirm_all"} else r["action"]
+            clicks_by_type[kind]=clicks_by_type.get(kind,0)+int(r["n"])
         hidden_id=class_id_by_name.get(hidden)
         noise=0; verified_count=0
         if hidden_id:

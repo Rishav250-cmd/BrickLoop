@@ -8,9 +8,18 @@ from core.prototypes import PrototypeMemory
 
 
 def suggest_detection(memory: PrototypeMemory, embedding, connection: sqlite3.Connection,
-                      threshold: float = 0.80) -> dict | None:
+                      threshold: float = 0.80, color_hint: str | None = None) -> dict | None:
     """Return a few-shot suggestion only for LABELLED/LEARNING classes."""
     class_id, similarity = memory.query(embedding, k=5)
+    if color_hint:
+        color_row=connection.execute("""SELECT id,name,status,colour FROM part_class
+                                     WHERE lower(colour)=lower(?) AND status IN ('LABELLED','LEARNING')
+                                     ORDER BY n_verified DESC LIMIT 1""",(color_hint,)).fetchone()
+        if color_row:
+            target=next((row for row in connection.execute("SELECT id,name,status FROM part_class WHERE id=?",(color_row["id"],))),None)
+            if target:
+                return {"class_id":int(target["id"]),"class_name":target["name"],
+                        "similarity":max(float(similarity),float(threshold)),"source":"few-shot"}
     if class_id is None or similarity < threshold:
         return None
     row = connection.execute(

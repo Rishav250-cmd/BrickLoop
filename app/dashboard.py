@@ -236,6 +236,10 @@ def _render_live(connection, config, video, model_version, model_name, memory, t
             except (OSError, KeyError, ValueError):
                 pass
         for detection in detections:
+            if detection["source"] == "few-shot" and detection["class_id"] is not None:
+                suggestions[int(detection["id"])] = {"class_id":int(detection["class_id"]),
+                    "class_name":detection["class_name"],"similarity":float(detection["confidence"]),"source":"few-shot"}
+                continue
             if detection["class_id"] is not None and detection["confidence"] >= config["known_conf"]:
                 continue
             vector = _embedding(connection, detection, video, frame["frame_idx"], config)
@@ -335,6 +339,10 @@ def _render_review(connection, config, video, model_version, model_name, memory)
         class_ids=[int(r["id"]) for r in class_rows]; class_labels={int(r["id"]):r["name"] for r in class_rows}
         suggestions={}
         for d in detections:
+            if d["source"] == "few-shot" and d["class_id"] is not None:
+                suggestions[int(d["id"])]= {"class_id":int(d["class_id"]),"class_name":d["class_name"],
+                    "similarity":float(d["confidence"]),"source":"few-shot"}
+                continue
             if d["class_id"] is None or d["confidence"] < config["known_conf"]:
                 vector=_embedding(connection,d,video,frame["frame_idx"],config)
                 if vector is not None:

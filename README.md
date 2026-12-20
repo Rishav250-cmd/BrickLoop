@@ -181,6 +181,16 @@ The simulation writes `data/sim/<video>_timeline.csv` and
 `data/sim/<video>_summary.json`. `--reset` recreates that video's simulation
 database and prototype copy without changing the dashboard database.
 
+The ezyZip-2 main demo simulation completed with:
+
+| Video | Total clicks | Confirm | Label | Not a part | Verified labels | Frame reached 10 / 25 / 50 | Pending retrains | Label noise |
+|---|---:|---:|---:|---:|---:|---|---|---:|
+| ezyZip-2 | 124 | 98 | 2 | 24 | 202 | 24 / 72 / 144 | 10, 25, 50, 100, 200 | 0 |
+
+Day 2 is accepted for the ezyZip-2 demo flow. Suggestions use a colour hint as
+a second opinion alongside prototype similarity, following the Part A
+colour-and-shape rules.
+
 ## Known limitations
 
 Novelty results on the current M0 / FastSAM setup:
@@ -195,10 +205,14 @@ Video 1 still produces false questions around hand movement and blur bursts.
 Recall also remains low on video 3, so the results are not a deployment-quality
 novelty measure.
 
+On ezyZip, the blue pin is first labelled at frame 540 and “Not a part” is the
+largest click type. Hand movement and blur bursts contribute to those repeated
+false questions.
+
 ## Roadmap
 
 - [x] **Day 1: Core backend.** SQLite schema, inference + tracking + cache, DINOv2 embeddings, prototype memory, novelty detection, replay script
-- [x] **Day 2: Dashboard.** Streamlit live view, new-parts inbox (*Label it / Not a part / Later*), review & correct, "confirm all in frame", bulk-fix similar, class manager, click counter, GT-guided click simulation
+- [x] **Day 2: Dashboard (accepted for ezyZip-2).** Streamlit live view, new-parts inbox (*Label it / Not a part / Later*), review & correct, "confirm all in frame", bulk-fix similar, class manager, click counter, GT-guided click simulation
 - [ ] **Day 3: Learning loop.** Dataset builder with replay, background retraining, promotion gate, demotion, end-to-end demo, click-cost chart
 
 ## Day 1 - how to run

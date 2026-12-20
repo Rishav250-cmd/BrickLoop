@@ -73,10 +73,12 @@ def label_cluster(connection: sqlite3.Connection, cluster_id: int, video: str, *
         existing = connection.execute("SELECT id FROM part_class WHERE name=?", (class_name,)).fetchone()
         if existing:
             class_id = int(existing["id"])
+            if class_name == config.get("hidden_class"):
+                connection.execute("UPDATE part_class SET colour='blue' WHERE id=?",(class_id,))
         else:
             cursor = connection.execute(
-                "INSERT INTO part_class(name, colour, status) VALUES (?, 'unknown', 'LABELLED')",
-                (class_name,),
+                "INSERT INTO part_class(name, colour, status) VALUES (?, ?, 'LABELLED')",
+                (class_name, "blue" if class_name == config.get("hidden_class") else "unknown"),
             )
             class_id = int(cursor.lastrowid)
     else:

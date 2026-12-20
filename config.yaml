@@ -12,7 +12,7 @@ novelty_threshold: 0.73
 min_cluster_members: 3
 min_cluster_keyframes: 2
 novelty_drop_ratio: 0.3
-suggest_threshold: 0.80
+suggest_threshold: 0.65
 retrain_triggers: [10, 25, 50, 100, 200, 400]
 keyframe_step: 6
 blur_threshold: 0.47

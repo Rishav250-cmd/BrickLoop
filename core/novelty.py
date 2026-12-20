@@ -10,6 +10,7 @@ import numpy as np
 
 from core.config import load_config
 from core.prototypes import PrototypeMemory
+from core.suggest import suggest_detection
 
 
 def box_iou(box_a, box_b) -> float:
@@ -205,6 +206,20 @@ class NoveltyDetector:
         return combined / max(float(np.linalg.norm(combined)), 1e-12)
 
     @staticmethod
+    def _colour_hint(image: np.ndarray, proposal: dict) -> str | None:
+        h,w=image.shape[:2]; mask=np.zeros((h,w),np.uint8)
+        polygon=proposal.get("polygon")
+        if polygon is not None and len(polygon)>=3: cv2.fillPoly(mask,[np.asarray(polygon,dtype=np.int32)],255)
+        else:
+            x1,y1,x2,y2=map(int,proposal["bbox"]); mask[max(0,y1):min(h,y2),max(0,x1):min(w,x2)]=255
+        hsv=cv2.cvtColor(image,cv2.COLOR_RGB2HSV); pixels=hsv[mask>0]
+        if not len(pixels): return None
+        saturated=pixels[:,1]>100
+        if float(saturated.mean())<.4: return None
+        if float(((pixels[:,0]>=90)&(pixels[:,0]<=135)&saturated).mean())>=.5: return "blue"
+        return None
+
+    @staticmethod
     def _polygon_proposal(polygon, confidence=1.0):
         points = np.asarray(polygon, dtype=np.float32).reshape(-1, 2)
         if len(points) < 3:
@@ -343,7 +358,8 @@ class NoveltyDetector:
         self.state["next_track_id"] += 1
         return track_id
 
-    def _persist_detection(self, frame_idx: int, proposal_idx: int, proposal: dict) -> int:
+    def _persist_detection(self, frame_idx: int, proposal_idx: int, proposal: dict,
+                           class_id: int | None = None, source: str = "model") -> int:
         connection = self.inference.connection
         frame_row = connection.execute(
             "SELECT id FROM frame WHERE video=? AND frame_idx=?", (self.video, frame_idx)
@@ -353,10 +369,12 @@ class NoveltyDetector:
         frame_id = frame_row["id"]
         embedding_idx = 10000 + proposal_idx
         existing = connection.execute(
-            "SELECT id FROM detection WHERE frame_id=? AND embedding_idx=? AND source='model'",
-            (frame_id, embedding_idx),
+            "SELECT id FROM detection WHERE frame_id=? AND embedding_idx=? AND source=?",
+            (frame_id, embedding_idx, source),
         ).fetchone()
         if existing:
+            connection.execute("UPDATE detection SET class_id=?,confidence=? WHERE id=?",
+                               (class_id,proposal["confidence"],existing["id"]))
             vector = np.asarray(proposal["embedding"], dtype=np.float32)
             connection.execute(
                 "INSERT OR REPLACE INTO detection_embedding(detection_id, dimension, vector) VALUES (?, ?, ?)",
@@ -366,9 +384,9 @@ class NoveltyDetector:
             return int(existing["id"])
         cursor = connection.execute(
             """INSERT INTO detection(frame_id, track_id, class_id, confidence, bbox, polygon,
-               embedding_idx, model_version, source) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'model')""",
-            (frame_id, proposal.get("track_id"), proposal["confidence"], json.dumps(proposal["bbox"]),
-             json.dumps(proposal.get("polygon")), embedding_idx, self.inference.model_version_id),
+               embedding_idx, model_version, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (frame_id, proposal.get("track_id"), class_id, proposal["confidence"], json.dumps(proposal["bbox"]),
+             json.dumps(proposal.get("polygon")), embedding_idx, self.inference.model_version_id, source),
         )
         vector = np.asarray(proposal["embedding"], dtype=np.float32)
         connection.execute(
@@ -475,10 +493,23 @@ class NoveltyDetector:
             proposal["embedding"] = vector
             proposal["cluster_embedding"] = self._combined_feature(image, proposal, vector)
             proposal["max_similarity"] = self.prototypes.max_similarity_to_known(vector)
+            proposal["suggestion"] = suggest_detection(
+                self.prototypes, vector, self.inference.connection,
+                threshold=float(self.config["suggest_threshold"]),
+                color_hint=self._colour_hint(image,proposal))
         track_frame = []
         novel = []
+        suggestions = []
         frame_gt = []
         for proposal_idx, proposal in enumerate(proposals):
+            if proposal.get("suggestion"):
+                did=self._persist_detection(frame["frame_idx"],proposal_idx,proposal,
+                                            proposal["suggestion"]["class_id"],"few-shot") if self.persist else None
+                proposal["detection_id"]=did
+                suggestions.append({**proposal["suggestion"],"bbox":proposal["bbox"],"polygon":proposal.get("polygon"),
+                                    "confidence":proposal["suggestion"]["similarity"],"detection_id":did,
+                                    "source":"few-shot"})
+                continue
             track_id = self._assign_track(proposal, known_detections)
             proposal["track_id"] = track_id
             track_frame.append({"bbox": proposal["bbox"], "track_id": track_id})
@@ -534,7 +565,8 @@ class NoveltyDetector:
         self._save_state()
         surfaced = [c for c in self.state["clusters"] if c.get("status") == "asked"]
         pending = [c for c in self.state["clusters"] if c.get("status") == "pending"]
-        return {"proposals": proposals, "novel": novel, "clusters": self.state["clusters"],
+        return {"proposals": proposals, "novel": novel, "suggestions": suggestions,
+                "clusters": self.state["clusters"],
                 "proposal_counts": proposal_counts, "containment_removed": containment_removed,
                 "removed_by_containment": removed_by_containment,
                 "skip_reason": None, "known_count": known_count,
