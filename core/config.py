@@ -33,6 +33,12 @@ def load_config(path: str | Path = CONFIG_PATH) -> dict[str, Any]:
     with config_path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream) or {}
 
+    # Optional overrides, e.g. to run the dashboard on an isolated demo copy:
+    #   BRICKLOOP_DB=data/demo/live/hitl.db BRICKLOOP_PROTOTYPES=data/demo/live/prototypes streamlit run app/dashboard.py
+    import os
+    for key, env in (("db_path", "BRICKLOOP_DB"), ("prototypes_dir", "BRICKLOOP_PROTOTYPES"), ("cache_dir", "BRICKLOOP_CACHE")):
+        if os.environ.get(env):
+            config[key] = os.environ[env]
     for key in ("weights", "m0_weights", "db_path", "cache_dir", "prototypes_dir"):
         value = Path(config[key]).expanduser()
         config[key] = str(value if value.is_absolute() else (PROJECT_ROOT / value).resolve())

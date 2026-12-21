@@ -33,32 +33,40 @@ def fresh_copy(source: Path,target: Path):
     finally: dst.close(); src.close()
 
 
-def simulate(video: str,max_frames: int|None=None,reset=False,sim_dir: str|None=None):
+def simulate(video: str,max_frames: int|None=None,reset=False,sim_dir: str|None=None,*,
+             weights="m0",initial_db: Path|None=None,prototype_source: Path|None=None,
+             output_dir: Path|None=None,start_frame: int|None=None,
+             stop_at_verified: int|None=None,timeline_name="timeline.csv",step=6,device=None):
     """sim_dir names the data/sim/<sim_dir> database to use (default: the video). Pass an existing
     one (e.g. ezyZip-2) to continue a simulation on another video with the same class and prototypes."""
     sim_dir=sim_dir or video
-    config=load_config(); video_dir=resolve_video(video,config); out=ROOT/"data"/"sim"/sim_dir
+    config=load_config()
+    if device is not None: config["device"]=device
+    video_dir=resolve_video(video,config)
+    out=Path(output_dir) if output_dir else ROOT/"data"/"sim"/sim_dir
     if sim_dir!=video and not reset and not (out/"hitl.db").exists():
         raise SystemExit(f"--sim-dir {sim_dir}: {out/'hitl.db'} does not exist; run that simulation first")
     tag=video if sim_dir==video else f"{sim_dir}+{video}"
     db_path=out/"hitl.db"; proto_dir=out/"prototypes"; cache_dir=out/"cache"
     if reset and out.exists(): shutil.rmtree(out)
     out.mkdir(parents=True,exist_ok=True)
-    if not db_path.exists(): fresh_copy(Path(config["db_path"]),db_path)
+    if not db_path.exists(): fresh_copy(initial_db or Path(config["db_path"]),db_path)
     proto_dir.mkdir(parents=True,exist_ok=True)
-    source_proto=Path(config["prototypes_dir"])/"prototypes.npz"
+    source_proto=prototype_source or Path(config["prototypes_dir"])/"prototypes.npz"
     target_proto=proto_dir/"prototypes.npz"
     if not target_proto.exists(): shutil.copy2(source_proto,target_proto)
     config.update(db_path=str(db_path),prototypes_dir=str(proto_dir),cache_dir=str(cache_dir))
     names=yaml.safe_load((video_dir/"data.yaml").read_text())["names"]
     connection=init_db(db_path)
     class_id_by_name={row["name"]:int(row["id"]) for row in connection.execute("SELECT id,name FROM part_class")}
-    inference=Inference("m0",config=config,db_path=db_path,cache_dir=cache_dir)
+    inference=Inference(weights,config=config,db_path=db_path,cache_dir=cache_dir)
     memory=PrototypeMemory.load(proto_dir)
     detector=NoveltyDetector(inference,memory,video=video,persist=True)
     timeline=[]; handled_clusters=set(); milestones={10:None,25:None,50:None}; hidden=config["hidden_class"]
     try:
-        frames=inference.process_video(video_dir,step=6,treat_as_unknown=[hidden],limit=max_frames)
+        frames=inference.process_video(video_dir,step=step,
+                                       treat_as_unknown=[hidden] if weights=="m0" else [],
+                                       limit=max_frames,start_frame=start_frame)
         for frame in frames:
             truth=ground_truth_class_boxes(video_dir,frame,names)
             result=detector.process_frame(frame,frame["detections"])
@@ -118,9 +126,12 @@ def simulate(video: str,max_frames: int|None=None,reset=False,sim_dir: str|None=
             hidden_id=class_id_by_name.get(hidden)
             verified=connection.execute("SELECT n_verified,status FROM part_class WHERE id=?",(hidden_id,)).fetchone() if hidden_id else (0,"UNKNOWN")
             clicks=connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            timeline.append({"frame":frame["frame_idx"],"clicks_so_far":clicks,"n_verified":verified[0],"class_status":verified[1]})
+            timeline.append({"frame":frame["frame_idx"],"clicks_so_far":clicks,"n_verified":verified[0],
+                             "class_status":verified[1],"model":Path(inference.weights_path).stem})
             for milestone in milestones:
                 if milestones[milestone] is None and verified[0]>=milestone: milestones[milestone]=frame["frame_idx"]
+            if stop_at_verified is not None and verified[0]>=stop_at_verified:
+                break
         clicks_by_type={}
         for r in connection.execute("SELECT action,COUNT(*) AS n FROM events GROUP BY action"):
             kind="confirm" if r["action"] in {"confirm","confirm_all"} else r["action"]
@@ -147,9 +158,9 @@ def simulate(video: str,max_frames: int|None=None,reset=False,sim_dir: str|None=
                  "verified_labels":verified_count,"label_noise":noise,"sim_dir":sim_dir,"per_video":per_video}
         (ROOT/"data"/"sim").mkdir(exist_ok=True)
         import csv
-        with (ROOT/"data"/"sim"/f"{tag}_timeline.csv").open("w",newline="") as stream:
-            writer=csv.DictWriter(stream,fieldnames=["frame","clicks_so_far","n_verified","class_status"]); writer.writeheader(); writer.writerows(timeline)
-        (ROOT/"data"/"sim"/f"{tag}_summary.json").write_text(json.dumps(summary,indent=2))
+        with (out/timeline_name).open("w",newline="") as stream:
+            writer=csv.DictWriter(stream,fieldnames=["frame","clicks_so_far","n_verified","class_status","model"]); writer.writeheader(); writer.writerows(timeline)
+        (out/f"{Path(timeline_name).stem}_summary.json").write_text(json.dumps(summary,indent=2))
         print(json.dumps(summary,indent=2)); return summary
     finally:
         inference.close(); connection.close()

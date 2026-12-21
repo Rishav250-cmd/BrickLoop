@@ -45,6 +45,8 @@ def database() -> sqlite3.Connection:
 
 def _model_version(connection: sqlite3.Connection, config: dict, model: str):
     weight_path = config["m0_weights"] if model == "m0" else config["weights"]
+    if model.startswith("v") and model[1:].isdigit():
+        weight_path = str(PROJECT_ROOT / "data" / "weights" / f"{model}.pt")
     return connection.execute(
         "SELECT id FROM model_version WHERE weights_path=? ORDER BY id DESC LIMIT 1", (weight_path,)
     ).fetchone()
@@ -449,6 +451,35 @@ def _render_classes(connection):
     else: st.caption("No pending retrain triggers.")
 
 
+def _render_models(connection):
+    rows=connection.execute("""SELECT id,weights_path,metrics_json,gate_result,deployed_at
+                                FROM model_version ORDER BY id""").fetchall()
+    display=[]
+    for row in rows:
+        try: metrics=json.loads(row["metrics_json"] or "{}")
+        except json.JSONDecodeError: metrics={}
+        decision=metrics.get("decision",{})
+        candidate=metrics.get("candidate",{})
+        new_class=candidate.get("long_friction_pin_3L") or {}
+        display.append({"Version":metrics.get("registration",{}).get("version",metrics.get("version",Path(row["weights_path"]).stem)),
+                        "Weights":Path(row["weights_path"]).name,"Gate":row["gate_result"] or "not evaluated",
+                        "Stability":f"{decision.get('stability_count','—')}/{decision.get('stability_required','—')}",
+                        "New class P":new_class.get("precision"),"New class R":new_class.get("recall"),
+                        "Deployed":row["deployed_at"] or "—"})
+    st.subheader("Model gate history")
+    if display:
+        st.dataframe(display,width="stretch",hide_index=True)
+        for row,shown in zip(rows,display):
+            try: metrics=json.loads(row["metrics_json"] or "{}")
+            except json.JSONDecodeError: metrics={}
+            decision=metrics.get("decision")
+            if decision and decision.get("reasons"):
+                with st.expander(f"{shown['Version']} gate details"):
+                    st.write("\n".join(f"• {reason}" for reason in decision["reasons"]))
+    else:
+        st.caption("No model versions have been registered yet.")
+
+
 def main():
     st.set_page_config(page_title="BrickLoop", page_icon="🧱", layout="wide")
     st.title("🧱 BrickLoop")
@@ -461,7 +492,7 @@ def main():
         st.header("Replay")
         video_names = [Path(dataset).name for dataset in config["datasets"]]
         video = st.selectbox("Video", video_names)
-        model_name = st.selectbox("Model", ["m0", "best"], index=0)
+        model_name = st.selectbox("Model", ["m0", "best", "v1", "v2", "v3", "v4"], index=0)
         threshold = st.slider("Novelty threshold", 0.0, 1.0,
                               float(config["novelty_threshold"]), 0.01)
         clicks = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
@@ -473,7 +504,8 @@ def main():
         model_version = -1
     else:
         model_version = int(model_row["id"])
-    live_tab, inbox_tab, review_tab, classes_tab = st.tabs(["Live", "New parts", "Review", "Classes"])
+    live_tab, inbox_tab, review_tab, classes_tab, models_tab = st.tabs(
+        ["Live", "New parts", "Review", "Classes", "Models"])
     with live_tab:
         if model_version >= 0:
             _render_live(connection, config, video, model_version, model_name, memory, threshold)
@@ -483,6 +515,8 @@ def main():
         _render_review(connection, config, video, model_version, model_name, memory)
     with classes_tab:
         _render_classes(connection)
+    with models_tab:
+        _render_models(connection)
 
 
 if __name__ == "__main__":

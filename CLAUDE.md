@@ -62,6 +62,11 @@ python scripts/diagnose_dataset.py --dataset data/retrain/v3_clean   # audit lab
 python scripts/register_model.py --weights data/weights/v3.pt --dataset data/retrain/v3_clean   # --dataset required
 python train/gate.py --model data/weights/v2.pt --baseline data/weights/m0.pt   # needs registration
 
+# demo (isolated DBs under data/demo/, never data/hitl.db)
+python scripts/run_demo.py --video ezyZip-2 --use-trained --device mps   # timeline, summary, chart
+python scripts/prepare_live_demo.py        # live/final dashboard copies; see docs/demo_script.md
+# config overrides: BRICKLOOP_DB, BRICKLOOP_PROTOTYPES, BRICKLOOP_CACHE
+
 pytest -q
 ```
 

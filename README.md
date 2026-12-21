@@ -10,7 +10,7 @@ BrickLoop is built on a YOLO11-seg model trained on 8 LEGO Technic part classes.
 4. **Promote**: a class becomes fully automatic only after it passes a measured accuracy gate.
 5. **Correct**: fixes made on the dashboard update the model, so the same mistake isn't repeated.
 
-> Status: 🚧 3-day build in progress. See [Roadmap](#roadmap).
+> Status: ✅ 3-day build complete: the hidden blue pin was discovered, learned and promoted to AUTO (v4, gate 2/2). See [Results](#results-day-3).
 
 ---
 
@@ -191,9 +191,56 @@ Day 2 is accepted for the ezyZip-2 demo flow. Suggestions use a colour hint as
 a second opinion alongside prototype similarity, following the Part A
 colour-and-shape rules.
 
-## Known limitations
+## Results (Day 3)
 
-Novelty results on the current M0 / FastSAM setup:
+The blue `long_friction_pin_3L` is hidden from M0 and plays the new part. Everything below is measured
+on the gate's **held-out frames**: the last 10% of each video (193 frames, 386 blue pins), never
+trained on. Matching uses mask IoU ≥ 0.5 at confidence 0.5, and classes are compared by name.
+
+### Gate history
+
+| Model | Training data | New-class P / R | Worst old-class drop | Gate |
+|---|---|---|---|---|
+| v1 | 13 frames (26 pins), 1 video (ezyZip-2) | 1.000 / **0.316** | 0.038 (beam_1x5 P) | **FAIL**: learned one scene (recall 0 on ezyZip and ezyZip-3) |
+| v2 | 80 frames from 3 videos, 120 replay; known-part labels not cleaned | 1.000 / 1.000 | **0.324** (L_beam_3x5 P) | **FAIL**: old classes dropped, ezyZip only |
+| v3 | clean frames only (80 from 2 videos), 250 replay, freeze=10, SGD lr0 0.002, 15 epochs | 1.000 / 1.000 | 0.001 | **PASS 1/2** (stability) |
+| v4 | same data as v3, seed 1 | 1.000 / 1.000 | 0.001 | **PASS 2/2 → AUTO** |
+
+**Why v2 failed.** In v2, the ezyZip frames' known-part labels were taken from stored detections. In
+that database, best.pt's outlines carried M0's class ids (a `core/infer.py` persistence issue), so
+257 of 540 known-part labels had the wrong class. v3 takes known-part labels from a fresh M0 run. It
+also keeps a frame only if it isn't blurred and M0's parts plus the verified pins equal the full
+22-part legend (the Part A rule).
+
+### v4 vs M0, per class (held-out frames)
+
+| Class | v4 P | v4 R | M0 P | M0 R |
+|---|---:|---:|---:|---:|
+| friction_pin_2L | 1.000 | 1.000 | 1.000 | 1.000 |
+| frictionless_pin_2L | 0.999 | 1.000 | 1.000 | 1.000 |
+| **long_friction_pin_3L** | **1.000** | **1.000** | n/a | n/a |
+| axle_pin_3L | 1.000 | 1.000 | 1.000 | 1.000 |
+| L_beam_2x4_black | 1.000 | 1.000 | 1.000 | 1.000 |
+| L_beam_3x5_yellow | 1.000 | 0.816 | 1.000 | 0.816 |
+| beam_1x7_yellow | 1.000 | 1.000 | 1.000 | 1.000 |
+| beam_1x5_yellow | 1.000 | 1.000 | 1.000 | 1.000 |
+
+Confusion of the blue pin with other classes is 0. The L_beam_3x5 recall of 0.816 is the same for both
+models: one L-beam in ezyZip-3 that M0 never detects, so it isn't a regression.
+
+### Blue pin per video (v4, held-out frames)
+
+| Video | Frames | Blue pins | TP | FP | FN | P | R |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ezyZip | 61 | 122 | 122 | 0 | 0 | 1.000 | 1.000 |
+| ezyZip-2 | 61 | 122 | 122 | 0 | 0 | 1.000 | 1.000 |
+| ezyZip-3 | 71 | 142 | 142 | 0 | 0 | 1.000 | 1.000 |
+
+**ezyZip-3 recall is 1.000 even though v4 had no ezyZip-3 blue-pin training frames.** The consistency
+check rejected all of them, because of the L-beam M0 misses. Compare v1, which scored recall 0 on
+every video it hadn't seen.
+
+### Novelty detection (M0 + FastSAM + colour blobs)
 
 | Video | False questions after ignore simulation | Recall | First found frame |
 |---|---:|---:|---:|
@@ -201,19 +248,104 @@ Novelty results on the current M0 / FastSAM setup:
 | ezyZip-2 | 7 | 0.926 | 0 |
 | ezyZip-3 | 9 | 0.500 | 0 |
 
-Video 1 still produces false questions around hand movement and blur bursts.
-Recall also remains low on video 3, so the results are not a deployment-quality
-novelty measure.
+### Simulated user (ground-truth guided, every 6th frame)
 
-On ezyZip, the blue pin is first labelled at frame 540 and “Not a part” is the
-largest click type. Hand movement and blur bursts contribute to those repeated
-false questions.
+| Run | Clicks | Confirm | Label | Not a part | Verified blue-pin labels | Label noise |
+|---|---:|---:|---:|---:|---:|---:|
+| ezyZip-2 (Day 2) | 124 | 98 | 2 | 24 | 202 | 0 |
+| + ezyZip-3 (same DB) | 132 | 118 | 0 | 14 | 236 | 0 |
+| + ezyZip (same DB) | 218 | 132 | 1 | 85 | 164 | 0 |
+
+On ezyZip-3, no new label was needed: the class and its prototypes carried over from ezyZip-2.
+
+### End-to-end demo (`scripts/run_demo.py`, ezyZip-2)
+
+![clicks timeline](docs/img/clicks_timeline.png)
+
+| Phase | Frames | Clicks | Notes |
+|---|---:|---:|---|
+| Discover → label → suggestions (M0) | 13 (frames 0–72) | 21 (2 label, 10 confirm, 9 not a part) | 26 verified labels, noise 0; 25-label trigger at frame 72 |
+| Retrains at the trigger | — | 0 | v1 FAIL, v2 FAIL, v3 PASS 1/2, v4 PASS 2/2 → v4 deployed, class AUTO |
+| AUTO with v4 | 88 (frames 78–600) | **4** (all "Not a part" novelty questions) | blue pin P = R = **1.000** (176/176, 0 FP; box IoU ≥ 0.5) |
+
+v4 trained on some ezyZip-2 frames. Among the post-AUTO frames it never saw (37 frames, plus 10
+held-out gate frames), it found all 94 blue pins with 0 false positives.
+
+### Comparison with the earlier loop simulation (report section 26)
+
+| `long_friction_pin_3L` | Clicks until AUTO | Verified labels | Retrains |
+|---|---:|---:|---:|
+| Report simulation (Part A) | 13 | 10 | 1 |
+| BrickLoop demo (this build) | 21 | 26 | 4 (2 failed, 2 passed) |
+
+The live loop needs more clicks than the report's idealised simulation. It adds real novelty proposals
+(9 false questions before AUTO), a 25-label trigger instead of 10, and a stricter gate: a multi-video
+held-out test, an old-class regression check, and 2 consecutive passes. After AUTO, the user is asked
+only 4 times in the remaining 88 frames.
+
+## Known limitations
+
+- **ezyZip false questions.** Hand movement and blur bursts create false novelty clusters: 34 false
+  questions on ezyZip, and "Not a part" is the largest click type there.
+- **Colour hint is only a second opinion.** It sits alongside prototype similarity (Part A colour and
+  shape rules), not as a classifier of its own.
+- **The simulated user is never wrong.** Answers come from ground truth, so label noise is 0. A real
+  user makes mistakes, and the review/correct tools aren't stress-tested here.
+- **Single scene.** Three videos of the same table, part set and lighting. The gate's test frames come
+  from the same videos as the training frames (only later in time), so they measure generalisation in
+  time, not to new scenes.
+- **Training runs on Google Colab.** MPS training crashes on the Mac; inference and the gate run
+  locally.
+- **One hidden L-beam.** M0 never detects one L_beam_3x5 in ezyZip-3. Every frame there fails the
+  exact-part-set check, so ezyZip-3 contributed no blue-pin training frames.
+- **Stale detections in `core/infer.py`.** When a frame already has detections from another model,
+  only the class ids are updated. The demo and dataset builder work around this; the dashboard does not.
+
+## How to run the demo
+
+```bash
+# end-to-end replay with the stored v1-v4 gate results (isolated DB in data/demo/; about 15 min on MPS)
+python scripts/run_demo.py --video ezyZip-2 --use-trained --device mps
+#   -> data/demo/timeline.csv, data/demo/summary.json, data/demo/clicks_timeline.png
+python scripts/run_demo.py --chart-only            # redraw the chart only
+
+# live dashboard walkthrough (docs/demo_script.md): isolated copies, data/hitl.db untouched
+python scripts/prepare_live_demo.py                # prints the two streamlit commands (ports 8501/8502)
+```
+
+Retraining a new candidate:
+
+```bash
+python train/build_dataset.py --videos all --db data/sim/ezyZip-2/hitl.db --name v3_clean --clean --replay 250 --zip
+# Colab: notebooks/retrain_colab.ipynb (ARCHIVE_NAME / OUT_NAME in the first cell) -> data/weights/vN.pt
+python scripts/register_model.py --weights data/weights/vN.pt --dataset data/retrain/v3_clean
+python train/gate.py --model data/weights/vN.pt --baseline data/weights/m0.pt   # PASS 2/2 -> AUTO + deploy
+```
+
+### Architecture
+
+```
+ frames ─▶ core/infer.py (YOLO M0/vN + ByteTrack, blur gate, cache) ─▶ SQLite (core/db.py)
+              │ known parts                          ▲ labels / confirms / corrections
+              ▼                                      │
+ core/novelty.py (FastSAM + blobs ─▶ filters ─▶ DINOv2+HSV ─▶ clusters) ─▶ app/dashboard.py
+              │ embeddings                           │ "New part found" · suggestions · Models tab
+              ▼                                      │
+ core/prototypes.py (FAISS) ◀── core/suggest.py ─────┘
+              │ verified labels (≥ 30, ≥ 2 videos)
+              ▼
+ train/build_dataset.py (clean frames + inpainted replay) ─▶ Colab notebook ─▶ data/weights/vN.pt
+              ▼
+ scripts/register_model.py ─▶ train/gate.py (held-out P/R, old-class drop, confusion, 2× stability)
+              ▼ PASS
+ class AUTO · model deployed · config current_model
+```
 
 ## Roadmap
 
 - [x] **Day 1: Core backend.** SQLite schema, inference + tracking + cache, DINOv2 embeddings, prototype memory, novelty detection, replay script
 - [x] **Day 2: Dashboard (accepted for ezyZip-2).** Streamlit live view, new-parts inbox (*Label it / Not a part / Later*), review & correct, "confirm all in frame", bulk-fix similar, class manager, click counter, GT-guided click simulation
-- [ ] **Day 3: Learning loop.** Dataset builder with replay, background retraining, promotion gate, demotion, end-to-end demo, click-cost chart
+- [x] **Day 3: Learning loop.** Dataset builder with replay and consistency check, Colab retraining, promotion gate (by class name, per video, stability), AUTO promotion, end-to-end demo, click-cost chart
 
 ## Day 1 - how to run
 

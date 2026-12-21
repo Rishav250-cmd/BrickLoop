@@ -172,7 +172,8 @@ class Inference:
         self.connection.commit()
 
     def process_video(self, video_dir: str | Path, step: int | None = None, force: bool = False,
-                      treat_as_unknown: list[str] | None = None, limit: int | None = None) -> list[dict]:
+                      treat_as_unknown: list[str] | None = None, limit: int | None = None,
+                      start_frame: int | None = None) -> list[dict]:
         """Process ordered frames, optionally sampling every `step` frames."""
         directory = Path(video_dir)
         direct_images = any(p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES for p in directory.iterdir())
@@ -184,6 +185,8 @@ class Inference:
         images = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
         frame_step = max(1, int(step or 1))
         images = images[::frame_step]
+        if start_frame is not None:
+            images = [path for path in images if _frame_index(path, 0) >= int(start_frame)]
         if limit is not None:
             images = images[:limit]
         video = _video_name(directory)

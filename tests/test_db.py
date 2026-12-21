@@ -24,3 +24,13 @@ def test_database_schema_and_seed(tmp_path):
         assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     finally:
         connection.close()
+
+
+def test_config_env_overrides(monkeypatch, tmp_path):
+    from core.config import load_config
+    monkeypatch.setenv("BRICKLOOP_DB", str(tmp_path / "x.db"))
+    monkeypatch.setenv("BRICKLOOP_PROTOTYPES", str(tmp_path / "p"))
+    cfg = load_config()
+    assert cfg["db_path"] == str(tmp_path / "x.db") and cfg["prototypes_dir"] == str(tmp_path / "p")
+    monkeypatch.delenv("BRICKLOOP_DB"); monkeypatch.delenv("BRICKLOOP_PROTOTYPES")
+    assert load_config()["db_path"].endswith("data/hitl.db")
