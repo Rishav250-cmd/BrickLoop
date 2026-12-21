@@ -21,6 +21,15 @@ def registration(weights: Path, dataset: Path, version: str) -> dict:
             'registered_weights':str(weights),'data_rule':manifest.get('data_rule')}
 
 
+def previous_candidate(c, before_id=None):
+    """Latest model_version created by registration (a retrained candidate), optionally before an id."""
+    for rid,raw in c.execute('SELECT id,metrics_json FROM model_version WHERE id<? ORDER BY id DESC',(before_id or 2**62,)):
+        try: m=json.loads(raw or '{}')
+        except json.JSONDecodeError: continue
+        if m.get('registration') or m.get('decision'): return (rid,)
+    return None
+
+
 def register(weights, dataset, db) -> tuple[int,dict,bool]:
     weights=Path(weights).expanduser().resolve(); dataset=Path(dataset).expanduser().resolve()
     if not weights.is_file(): raise SystemExit(f'Weights not found: {weights}')
@@ -35,7 +44,10 @@ def register(weights, dataset, db) -> tuple[int,dict,bool]:
         metrics['registration']=reg
         c.execute('UPDATE model_version SET metrics_json=? WHERE id=?',(json.dumps(metrics),existing[0])); c.commit()
         return existing[0],reg,False
-    parent=c.execute('SELECT id FROM model_version WHERE weights_path=? ORDER BY id DESC LIMIT 1',(str(Path(cfg['m0_weights']).resolve()),)).fetchone()
+    # Parent = the previous candidate (latest registered retrain); the first candidate's parent is M0.
+    parent=previous_candidate(c)
+    if not parent:
+        parent=c.execute('SELECT id FROM model_version WHERE weights_path=? ORDER BY id DESC LIMIT 1',(str(Path(cfg['m0_weights']).resolve()),)).fetchone()
     if not parent: raise SystemExit('M0 parent is not registered in this database; initialize the configured database first.')
     cur=c.execute('INSERT INTO model_version(parent_id,weights_path,metrics_json,gate_result) VALUES(?,?,?,?)',
                   (parent[0],str(weights),json.dumps({'registration':reg}),'trained'))

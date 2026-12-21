@@ -27,7 +27,7 @@ gate_new_recall: 0.95
 gate_old_max_drop: 0.02
 gate_max_confusion: 0.02
 gate_consecutive: 2
-current_model: data/weights/m0.pt
+current_model: data/weights/v4.pt
 # Expected parts per frame (GT legend, same in all 3 videos); used by the dataset consistency check
 part_legend:
   friction_pin_2L: 4

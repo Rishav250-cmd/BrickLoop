@@ -77,7 +77,40 @@ def gate_decision(candidate, baseline, consecutive=2, prior_passes=0, new_class=
     stability=(prior_passes+1) if passed else 0
     if passed and stability < consecutive: reasons.append(f"stability: {stability}/{consecutive} consecutive passing retrains")
     return {'passed':passed and stability>=consecutive,'current_pass':passed,'stability_count':stability,
+            'stability_required':consecutive,'new_class':new_class,
             'confusion':frac,'old_classes_checked':old_checked,'reasons':reasons}
+
+
+def prior_consecutive_passes(connection, row_id, new_class=NEW_CLASS) -> int:
+    """Consecutive metric passes (decision.current_pass) of the gated candidates for new_class
+    registered before row_id, newest first. A result that failed only on stability is a metric pass;
+    any metric failure ends the run. Rows never gated (baseline, M0, ungated) are skipped."""
+    n=0
+    for _,raw in connection.execute('SELECT id,metrics_json FROM model_version WHERE id<? ORDER BY id DESC',(row_id,)):
+        try: d=json.loads(raw or '{}').get('decision')
+        except json.JSONDecodeError: d=None
+        if not d or d.get('new_class',NEW_CLASS)!=new_class: continue
+        if not d.get('current_pass'): break
+        n+=1
+    return n
+
+
+def promote(connection, row_id, candidate, new_class=NEW_CLASS, extra_dbs=(), config_path=None, colour='blue'):
+    """Gate passed: new class -> AUTO (created if missing), model marked deployed, config current_model."""
+    m=candidate[new_class]
+    for con in (connection,*extra_dbs):
+        if con.execute('SELECT 1 FROM part_class WHERE name=?',(new_class,)).fetchone() is None:
+            con.execute("INSERT INTO part_class(name,colour,status) VALUES(?,?,'AUTO')",(new_class,colour))
+        con.execute("UPDATE part_class SET status='AUTO',precision=?,recall=? WHERE name=?",(m['precision'],m['recall'],new_class))
+        con.commit()
+    connection.execute("UPDATE model_version SET deployed_at=CURRENT_TIMESTAMP WHERE id=?",(row_id,)); connection.commit()
+    weights=connection.execute('SELECT weights_path FROM model_version WHERE id=?',(row_id,)).fetchone()[0]
+    if config_path is not None:
+        cfg=Path(config_path); text=cfg.read_text(); w=Path(weights)
+        value=str(w.relative_to(ROOT)) if w.is_relative_to(ROOT) else str(w)
+        text,n=re.subn(r'^current_model:.*$',f'current_model: {value}',text,flags=re.M)
+        cfg.write_text(text if n else text.rstrip('\n')+f'\ncurrent_model: {value}\n')
+    return weights
 
 
 def demote_if_below(connection, class_id, measured_precision, target=.95):
@@ -186,6 +219,7 @@ def format_report(candidate, baseline, decision, data_rule=None) -> str:
     out+=['',f"confusion {NEW_CLASS} <-> other classes: {decision['confusion']:.3f}"]
     if data_rule is not None:
         out.append(f"data rule (>= {MIN_VERIFIED_INSTANCES} instances, >= {MIN_VIDEOS} videos): {'PASS' if data_rule['passed'] else 'FAIL'} {data_rule.get('per_video',{})}")
+    out.append(f"stability: {decision['stability_count']}/{decision.get('stability_required','?')} consecutive metric-passing retrains")
     out.append(f"GATE: {'PASS' if decision['passed'] else 'FAIL'}")
     out+=[f'  - {r}' for r in decision['reasons']]
     return '\n'.join(out)
@@ -213,13 +247,14 @@ def main():
     if not row: raise RuntimeError('Candidate weights must be registered as a model_version before gating')
     datasets=[Path(x) for x in cfg['datasets']]
     candidate=evaluate(a.model,a.device,a.imgsz,datasets); baseline=evaluate(a.baseline,a.device,a.imgsz,datasets)
-    prior=con.execute("select count(*) from model_version where id<? and gate_result like 'pass%'",(row['id'],)).fetchone()[0]
+    prior=prior_consecutive_passes(con,row['id'])
     decision=gate_decision(candidate,baseline,consecutive,prior,
                            min_precision=cfg.get('gate_new_precision',.95),min_recall=cfg.get('gate_new_recall',.95),
                            max_drop=cfg.get('gate_old_max_drop',.02),max_confusion=cfg.get('gate_max_confusion',.02))
     data_rule=_dataset_data_rule(model_path,con)
     if data_rule is not None and not data_rule['passed']:
-        decision['passed']=False; decision['reasons'].append('data rule: '+'; '.join(data_rule['reasons']))
+        decision['passed']=False; decision['current_pass']=False; decision['stability_count']=0
+        decision['reasons'].append('data rule: '+'; '.join(data_rule['reasons']))
     prev=json.loads(con.execute('select metrics_json from model_version where id=?',(row['id'],)).fetchone()[0] or '{}')
     registration=prev.get('registration') or {k:v for k,v in prev.items() if k not in ('candidate','baseline','decision','data_rule')}
     metrics={'registration':registration,'candidate':candidate,'baseline':baseline,'decision':decision,'data_rule':data_rule}; conf=np.asarray(candidate['_confusion'])
@@ -232,4 +267,15 @@ def main():
     con.execute('update model_version set metrics_json=?,gate_result=? where id=?',(json.dumps(metrics),('pass' if decision['passed'] else 'fail')+': '+json.dumps(decision['reasons']),row['id'])); con.commit()
     (gate_dir/f"model_{row['id']}_report.json").write_text(json.dumps(metrics,indent=2))
     print(format_report(candidate,baseline,decision,data_rule)); print(f'Confusion matrix: {png}')
+    if decision['passed']:
+        extra=[]; promoted_in=[str(db)]
+        src=Path(((metrics.get('registration') or {}).get('dataset_manifest')) or '')
+        if src.is_file():
+            sdb=Path(json.loads(src.read_text()).get('db','')); sdb=sdb if sdb.is_absolute() else ROOT/sdb
+            if sdb.is_file() and sdb.resolve()!=db.resolve():
+                extra.append(sqlite3.connect(sdb)); promoted_in.append(str(sdb))
+        cfg_file=Path(a.config); cfg_file=cfg_file if cfg_file.is_absolute() else ROOT/cfg_file
+        weights=promote(con,row['id'],candidate,extra_dbs=extra,config_path=cfg_file)
+        print(f"PROMOTED: {NEW_CLASS} -> AUTO in {' and '.join(promoted_in)}; "
+              f"model_version {row['id']} deployed; current_model = {weights}")
 if __name__=='__main__': main()
