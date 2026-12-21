@@ -121,7 +121,7 @@ def evaluate(model_path, device='mps', imgsz=960, datasets=None, conf=.5):
     known={i for i in cmap.values() if i is not None}
     rows=heldout_rows(datasets)
     n=len(NAMES); matrix=np.zeros((n+1,n+1),np.int64); tp=np.zeros(n); fp=np.zeros(n); fn=np.zeros(n)
-    new_i=NAMES.index(NEW_CLASS); per_video={}
+    new_i=NAMES.index(NEW_CLASS); per_video={}; per_class_video={}
     for video,image_path,label_path in rows:
         if not label_path.exists(): raise RuntimeError(f'Missing held-out GT: {label_path}')
         image=cv2.imread(str(image_path)); h,w=image.shape[:2]; gt=[]
@@ -136,19 +136,20 @@ def evaluate(model_path, device='mps', imgsz=960, datasets=None, conf=.5):
                 cid=cmap.get(int(cls))
                 if cid is not None: pred.append((cid,_poly_mask(xy,w,h)))
         pv=per_video.setdefault(video,Counter(frames=0)); pv['frames']+=1
+        vc=per_class_video.setdefault(video,np.zeros((3,n),np.int64))  # rows: tp, fp, fn
         used=set()
         for gc,gm in gt:
             score,pi=max(((_iou(gm,pm),pi) for pi,(pc,pm) in enumerate(pred) if pi not in used),default=(0,-1))
             if score>=.5:
                 used.add(pi); pc=pred[pi][0]; matrix[gc,pc]+=1
-                if gc==pc: tp[gc]+=1
-                else: fn[gc]+=1; fp[pc]+=1
-            else: matrix[gc,MISS]+=1; fn[gc]+=1; pc=None
+                if gc==pc: tp[gc]+=1; vc[0,gc]+=1
+                else: fn[gc]+=1; fp[pc]+=1; vc[2,gc]+=1; vc[1,pc]+=1
+            else: matrix[gc,MISS]+=1; fn[gc]+=1; vc[2,gc]+=1; pc=None
             if gc==new_i: pv['tp' if pc==new_i else 'fn']+=1
             elif pc==new_i: pv['fp']+=1
         for pi,(pc,_) in enumerate(pred):
             if pi not in used:
-                matrix[MISS,pc]+=1; fp[pc]+=1
+                matrix[MISS,pc]+=1; fp[pc]+=1; per_class_video[video][1,pc]+=1
                 if pc==new_i: per_video[video]['fp']+=1
     metrics={nm:({'precision':float(tp[i]/max(1,tp[i]+fp[i])),'recall':float(tp[i]/max(1,tp[i]+fn[i])),
                   'tp':int(tp[i]),'fp':int(fp[i]),'fn':int(fn[i])} if i in known else None)
@@ -156,6 +157,9 @@ def evaluate(model_path, device='mps', imgsz=960, datasets=None, conf=.5):
     metrics['_per_video_new_class']=({v:{'frames':c['frames'],'gt':c['tp']+c['fn'],'tp':c['tp'],'fp':c['fp'],'fn':c['fn'],
                                          'precision':c['tp']/max(1,c['tp']+c['fp']),'recall':c['tp']/max(1,c['tp']+c['fn'])}
                                       for v,c in sorted(per_video.items())} if new_i in known else None)
+    metrics['_per_video']={v:{nm:({'precision':float(a[0,i]/max(1,a[0,i]+a[1,i])),'recall':float(a[0,i]/max(1,a[0,i]+a[2,i])),
+                                   'tp':int(a[0,i]),'fp':int(a[1,i]),'fn':int(a[2,i])} if i in known else None)
+                              for i,nm in enumerate(NAMES)} for v,a in sorted(per_class_video.items())}
     metrics['_confusion']=matrix.tolist(); metrics['_frames']=len(rows); metrics['_model_names']=[str(x) for x in (model.names.values() if isinstance(model.names,dict) else model.names)]
     return metrics
 

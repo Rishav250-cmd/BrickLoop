@@ -89,7 +89,7 @@ def spread(items: list, n: int) -> list:
 def eligible_frames(con, video_dirs: dict[str, Path]) -> dict[str, list[dict]]:
     """Complete verified new-class frames per video, excluding the gate's held-out frames."""
     out = defaultdict(list); skipped = Counter()
-    rows = con.execute("""SELECT f.id frame_id,f.video,f.frame_idx,f.image_path,
+    rows = con.execute("""SELECT f.id frame_id,f.video,f.frame_idx,f.image_path,f.blur_score,
           SUM(CASE WHEN l.verified=1 THEN 1 ELSE 0 END) n_verified, COUNT(*) n_total
           FROM frame f JOIN detection d ON d.frame_id=f.id JOIN label l ON l.detection_id=d.id
           JOIN part_class c ON c.id=l.class_id
@@ -107,7 +107,7 @@ def eligible_frames(con, video_dirs: dict[str, Path]) -> dict[str, list[dict]]:
         polys = [p for p in polys if len(p) >= 3]
         if not polys: skipped[(v, "no polygon")] += 1; continue
         out[v].append({"frame_id": r["frame_id"], "video": v, "frame_idx": r["frame_idx"],
-                       "image_path": r["image_path"], "polygons": polys})
+                       "image_path": r["image_path"], "blur_score": r["blur_score"], "polygons": polys})
     return dict(out), skipped
 
 
@@ -118,19 +118,35 @@ def gt_new_class_count(video_dir: Path, image_path: str) -> int:
     return sum(1 for line in lab.read_text().splitlines() if line.split() and int(line.split()[0]) == NEW_ID)
 
 
-def frame_lines(con, fr, w, h, class_by_row):
+def m0_known_parts(model, image_path, pin_polys, w, h, imgsz=960):
+    """Fresh M0 prediction (conf >= 0.5): known-class (NAMES id, polygon) pairs, mapped by name.
+    Predictions overlapping a verified new-class polygon are dropped (M0 calling a pin an old part)."""
+    r = model.predict(str(image_path), conf=.5, iou=.5, imgsz=imgsz, device=load_config()["device"], verbose=False)[0]
+    pins = [_mask(p, w, h) for p in pin_polys]; out = []; dropped = 0
+    if r.masks is None: return out, dropped
+    for c, xy in zip(r.boxes.cls.cpu().numpy().astype(int), r.masks.xy):
+        name = r.names[int(c)]
+        if name not in NAMES or name == NEW_CLASS or len(xy) < 3: continue
+        if any(_overlap(_mask(xy, w, h), m) > .3 for m in pins): dropped += 1; continue
+        out.append((NAMES.index(name), np.asarray(xy, np.float32)))
+    return out, dropped
+
+
+def consistency_reason(fr, legend: dict, blur_threshold: float, tolerate_missing: int = 0) -> str | None:
+    """None if the frame holds the exact expected part set (Part A rule), else why it is rejected."""
+    if (fr.get("blur_score") or 0) > blur_threshold: return "blurred"
+    have = Counter(NAMES[c] for c, _ in fr["known"]); have[NEW_CLASS] = len(fr["polygons"])
+    diff = {n: have[n] - legend[n] for n in NAMES if have[n] != legend[n]}
+    if not diff: return None
+    if any(d > 0 for d in diff.values()) or -sum(diff.values()) > tolerate_missing:
+        return "count " + ",".join(f"{n}{d:+d}" for n, d in sorted(diff.items()))
+    return None
+
+
+def frame_lines(fr, w, h):
     lines = [yolo_line(NEW_ID, p, w, h) for p in fr["polygons"]]
-    new_masks = [_mask(p, w, h) for p in fr["polygons"]]
-    dropped = 0
-    for cid, raw in con.execute("""SELECT class_id,polygon FROM detection WHERE frame_id=? AND confidence>=0.5
-                                   AND source='model' AND deleted=0 AND class_id IS NOT NULL""", (fr["frame_id"],)):
-        name = class_by_row.get(cid)
-        if name not in NAMES or name == NEW_CLASS: continue
-        pts = poly_points(raw)
-        if len(pts) < 3: continue
-        if any(_overlap(_mask(pts, w, h), m) > .3 for m in new_masks): dropped += 1; continue
-        lines.append(yolo_line(NAMES.index(name), pts, w, h))
-    return [x for x in lines if x], dropped
+    lines += [yolo_line(c, pts, w, h) for c, pts in fr["known"]]
+    return [x for x in lines if x]
 
 
 def replay_source_label(src: Path) -> Path | None:
@@ -144,13 +160,25 @@ def replay_source_label(src: Path) -> Path | None:
 
 def build(db_path: Path, out: Path, videos: list[str] | None = None, max_frames: int = 80, max_share: float = .5,
           val_frac: float = .15, oversample: int = 2, augment: bool = True, replay_n: int = 120, seed: int = 17,
-          make_zip: bool = False):
+          make_zip: bool = False, clean: bool = False, tolerate_missing: int = 0, replay_mode: str = "spread"):
     cfg = load_config()
     video_dirs = {Path(d).name: Path(d) for d in cfg["datasets"]}
     if videos: video_dirs = {v: video_dirs[v] for v in videos}
     con = sqlite3.connect(db_path); con.row_factory = sqlite3.Row
     class_by_row = {r["id"]: r["name"] for r in con.execute("SELECT id,name FROM part_class")}
     frames, skipped = eligible_frames(con, video_dirs)
+    from ultralytics import YOLO
+    m0_model = YOLO(cfg["m0_weights"]); legend = cfg["part_legend"]
+    rejected = {v: Counter() for v in video_dirs}; complete = {v: len(frames.get(v, [])) for v in video_dirs}
+    for v in list(frames):
+        kept = []
+        for fr in frames[v]:
+            img = cv2.imread(fr["image_path"]); h, w = img.shape[:2]
+            fr["known"], fr["m0_dropped"] = m0_known_parts(m0_model, fr["image_path"], fr["polygons"], w, h)
+            why = consistency_reason(fr, legend, float(cfg["blur_threshold"]), tolerate_missing) if clean else None
+            if why: rejected[v][why] += 1
+            else: kept.append(fr)
+        frames[v] = kept
     available = {v: len(frames.get(v, [])) for v in video_dirs}
     quotas = allocate({v: n for v, n in available.items() if n}, max_frames, max_share)
     chosen = {v: spread(frames[v], q) for v, q in quotas.items() if q}
@@ -167,7 +195,7 @@ def build(db_path: Path, out: Path, videos: list[str] | None = None, max_frames:
     if not rule["passed"]:
         con.close()
         raise SystemExit("Data rule not met, dataset NOT built: " + "; ".join(rule["reasons"]) +
-                         f"\navailable complete verified frames per video: {available}")
+                         f"\nframes kept per video: {available}; rejected: { {v: dict(r) for v, r in rejected.items()} }")
 
     if out.exists(): raise SystemExit(f"{out} already exists; pick another --name or remove it")
     for s in ("train", "val"):
@@ -176,6 +204,9 @@ def build(db_path: Path, out: Path, videos: list[str] | None = None, max_frames:
     counts = {s: Counter() for s in ("train", "val")}; images = Counter()
     manifest = {"db": str(db_path), "seed": seed, "max_frames": max_frames, "max_share": max_share, "val_frac": val_frac,
                 "oversample": oversample, "augment": augment, "data_rule": rule, "available_frames": available,
+                "clean": clean, "tolerate_missing": tolerate_missing, "part_legend": legend,
+                "complete_verified_frames": complete, "rejected": {v: dict(r) for v, r in rejected.items()},
+                "known_labels_from": "fresh M0 prediction (conf>=0.5), pin overlaps dropped",
                 "skipped": {f"{v}:{why}": n for (v, why), n in skipped.items()},
                 "frames": [], "replay": [], "per_video": {}}
 
@@ -185,6 +216,11 @@ def build(db_path: Path, out: Path, videos: list[str] | None = None, max_frames:
         images[split_] += 1
         for line in lines: counts[split_][NAMES[int(line.split()[0])]] += 1
 
+    for v in video_dirs:
+        if v in chosen: continue
+        manifest["per_video"][v] = {"frames_train": 0, "frames_val": 0, "instances_train": 0, "instances_val": 0, "train_images": 0,
+                                    "frame_idx_range": None, "heldout_cutoff": heldout_cutoff(video_dirs[v]),
+                                    "m0_labels_dropped_on_pin": 0, "gt_pins_unlabelled": 0}
     for v, lst in chosen.items():
         pv = {"frames_train": 0, "frames_val": 0, "instances_train": 0, "instances_val": 0,
               "train_images": 0, "frame_idx_range": [lst[0]["frame_idx"], lst[-1]["frame_idx"]],
@@ -192,7 +228,7 @@ def build(db_path: Path, out: Path, videos: list[str] | None = None, max_frames:
         for fr in lst:
             img = cv2.imread(fr["image_path"])
             if img is None: raise FileNotFoundError(fr["image_path"])
-            h, w = img.shape[:2]; lines, dropped = frame_lines(con, fr, w, h, class_by_row)
+            h, w = img.shape[:2]; lines = frame_lines(fr, w, h); dropped = fr["m0_dropped"]
             s = split[fr["frame_id"]]; tag = v.replace("-", "_"); name = f"new_{tag}_{fr['frame_idx']:06d}"
             write(s, name, img, lines)
             files = [name]
@@ -210,12 +246,19 @@ def build(db_path: Path, out: Path, videos: list[str] | None = None, max_frames:
         manifest["per_video"][v] = pv
     con.close()
 
-    # Replay: same seeded selection as v1; held-out frames are excluded defensively.
+    # Replay from M0 train; held-out frames are excluded defensively.
     m0 = ROOT / "data/m0_dataset"; m0_names = yaml.safe_load((m0 / "data.yaml").read_text())["names"]
-    candidates = sorted((m0 / "train/images").glob("*.jpg")); random.Random(seed).shuffle(candidates)
+    candidates = sorted((m0 / "train/images").glob("*.jpg"))
+    if replay_mode == "random":   # v1/v2 selection
+        random.Random(seed).shuffle(candidates); candidates = candidates[:replay_n]
+    else:                         # equal share per video, evenly spaced in time
+        by_vid = defaultdict(list)
+        for c in candidates: by_vid[re.match(r"(ezyZip(?:_\d)?)_", c.stem).group(1)].append(c)
+        q = allocate({v: len(l) for v, l in by_vid.items()}, replay_n, 1.0)
+        candidates = [c for v in sorted(by_vid) for c in spread(by_vid[v], q[v])]
     cutoffs = {v: heldout_cutoff(d) for v, d in {Path(d).name: Path(d) for d in cfg["datasets"]}.items()}
     rcount = Counter()
-    for src in candidates[:replay_n]:
+    for src in candidates:
         m = re.match(r"(ezyZip(?:_\d)?)_(\d{6})_", src.stem); vid = m.group(1).replace("_", "-"); idx = int(m.group(2))
         if idx > cutoffs[vid]: raise RuntimeError(f"replay frame {src.name} is a gate held-out frame")
         lab = m0 / "train/labels" / (src.stem + ".txt"); lines = []
@@ -238,7 +281,7 @@ def build(db_path: Path, out: Path, videos: list[str] | None = None, max_frames:
         manifest["replay"].append({"file": name, "path": str(src), "video": vid, "hidden_inpaint_polygons": len(hidden)})
 
     manifest["counts_per_class"] = {s: {n: counts[s][n] for n in NAMES} for s in counts}
-    manifest["images"] = dict(images); manifest["replay_per_video"] = dict(rcount)
+    manifest["images"] = dict(images); manifest["replay_per_video"] = dict(rcount); manifest["replay_mode"] = replay_mode
     (out / "data.yaml").write_text(f"path: {out.resolve()}\ntrain: train/images\nval: val/images\nnc: 8\nnames:\n" + "".join(f"- {n}\n" for n in NAMES))
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     print_manifest(manifest, out)
@@ -249,9 +292,15 @@ def build(db_path: Path, out: Path, videos: list[str] | None = None, max_frames:
 def print_manifest(m, out):
     total_frames = sum(p["frames_train"] + p["frames_val"] for p in m["per_video"].values())
     print(f"Dataset: {out}")
+    if m.get("clean"):
+        print(f"Consistency check (not blurred, M0 known parts + verified pins == legend {m['part_legend']}):")
+        for v in m["per_video"]:
+            print(f"  {v:10s} complete verified frames {m['complete_verified_frames'].get(v, 0):4d}  kept {m['available_frames'].get(v, 0):4d}  "
+                  f"rejected {sum(m['rejected'].get(v, {}).values()):4d} {m['rejected'].get(v, {})}")
     print(f"{'video':10s} {'avail':>5s} {'train fr':>8s} {'val fr':>6s} {'share':>6s} {'inst tr':>7s} {'inst val':>8s} {'train img':>9s} {'idx range':>11s} {'cutoff':>6s} {'replay':>6s}")
     for v, p in m["per_video"].items():
         n = p["frames_train"] + p["frames_val"]
+        if not n: print(f"{v:10s} {m['available_frames'].get(v, 0):5d}  (no new-class frames)  replay {m['replay_per_video'].get(v, 0)}"); continue
         print(f"{v:10s} {m['available_frames'][v]:5d} {p['frames_train']:8d} {p['frames_val']:6d} {n/total_frames:6.1%} "
               f"{p['instances_train']:7d} {p['instances_val']:8d} {p['train_images']:9d} {str(p['frame_idx_range']):>11s} "
               f"{p['heldout_cutoff']:6d} {m['replay_per_video'].get(v, 0):6d}")
@@ -283,6 +332,10 @@ if __name__ == "__main__":
     ap.add_argument("--val-frac", type=float, default=.15); ap.add_argument("--oversample", type=int, default=2)
     ap.add_argument("--no-augment", action="store_true"); ap.add_argument("--replay", type=int, default=120)
     ap.add_argument("--seed", type=int, default=17); ap.add_argument("--zip", action="store_true")
+    ap.add_argument("--clean", action="store_true", help="keep only non-blurred frames with the exact legend part set")
+    ap.add_argument("--tolerate-missing", type=int, default=0, help="with --clean: allow this many known parts missed by M0")
+    ap.add_argument("--replay-mode", choices=["spread", "random"], default="spread")
     a = ap.parse_args()
     build(a.db, ROOT / "data/retrain" / a.name, None if a.videos == "all" else a.videos.split(","), a.max_frames,
-          a.max_share, a.val_frac, a.oversample, not a.no_augment, a.replay, a.seed, a.zip)
+          a.max_share, a.val_frac, a.oversample, not a.no_augment, a.replay, a.seed, a.zip, a.clean,
+          a.tolerate_missing, a.replay_mode)

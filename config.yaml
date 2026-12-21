@@ -28,3 +28,13 @@ gate_old_max_drop: 0.02
 gate_max_confusion: 0.02
 gate_consecutive: 2
 current_model: data/weights/m0.pt
+# Expected parts per frame (GT legend, same in all 3 videos); used by the dataset consistency check
+part_legend:
+  friction_pin_2L: 4
+  frictionless_pin_2L: 4
+  long_friction_pin_3L: 2
+  axle_pin_3L: 3
+  L_beam_2x4_black: 2
+  L_beam_3x5_yellow: 2
+  beam_1x7_yellow: 2
+  beam_1x5_yellow: 3

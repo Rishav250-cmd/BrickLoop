@@ -51,13 +51,15 @@ python scripts/simulate_user.py --video ezyZip-2 --reset        # fresh sim DB
 python scripts/simulate_user.py --video ezyZip-3 --sim-dir ezyZip-2   # continue same DB/class/prototypes
 
 # build a retraining dataset (enforces >= 30 verified instances from >= 2 videos)
-python train/build_dataset.py --videos all --db data/sim/ezyZip-2/hitl.db --name v2_multi --zip
-#   -> data/retrain/v2_multi/ (+ manifest.json) and data/retrain/v2_multi.zip
+python train/build_dataset.py --videos all --db data/sim/ezyZip-2/hitl.db --name v3_clean --clean --replay 250 --zip
+#   -> data/retrain/v3_clean/ (+ manifest.json) and data/retrain/v3_clean.zip
+#   --clean keeps only non-blurred frames whose M0 known parts + verified pins == config part_legend
+python scripts/diagnose_dataset.py --dataset data/retrain/v3_clean   # audit labels vs GT (sim only)
 
 # train on Colab: upload the zip + m0.pt to My Drive, set ARCHIVE/OUT_NAME in the first code cell
 # of notebooks/retrain_colab.ipynb, run all, download vN.pt into data/weights/
 
-python scripts/register_model.py --weights data/weights/v2.pt --dataset data/retrain/v2_multi
+python scripts/register_model.py --weights data/weights/v3.pt --dataset data/retrain/v3_clean   # --dataset required
 python train/gate.py --model data/weights/v2.pt --baseline data/weights/m0.pt   # needs registration
 
 pytest -q
@@ -69,3 +71,12 @@ pytest -q
 - Confusion (new class ↔ other classes, misses excluded) < 2%.
 - Stability: passes on `gate_consecutive` (2) retrains in a row.
 - Data rule before training: ≥ 30 verified new-class instances from ≥ 2 videos.
+
+## Known pitfalls
+- `core/infer.py` `_persist`: if a frame already has detections (e.g. from another model in a copied
+  DB), it only UPDATEs `class_id` by `embedding_idx`, leaving the old polygons. The ezyZip frames in
+  `data/sim/ezyZip-2/hitl.db` carry best.pt polygons with M0 classes. build_dataset.py therefore takes
+  known-class labels from a fresh M0 prediction, never from stored detections.
+- Ultralytics ignores `lr0` when `optimizer='auto'`; the notebook sets `optimizer='SGD'` explicitly.
+- M0 never detects one L_beam_3x5_yellow in ezyZip-3 (19/20 known parts), so `--clean` rejects all
+  ezyZip-3 frames (`--tolerate-missing 1` would allow them).
