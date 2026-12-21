@@ -33,8 +33,14 @@ def fresh_copy(source: Path,target: Path):
     finally: dst.close(); src.close()
 
 
-def simulate(video: str,max_frames: int|None=None,reset=False):
-    config=load_config(); video_dir=resolve_video(video,config); out=ROOT/"data"/"sim"/video
+def simulate(video: str,max_frames: int|None=None,reset=False,sim_dir: str|None=None):
+    """sim_dir names the data/sim/<sim_dir> database to use (default: the video). Pass an existing
+    one (e.g. ezyZip-2) to continue a simulation on another video with the same class and prototypes."""
+    sim_dir=sim_dir or video
+    config=load_config(); video_dir=resolve_video(video,config); out=ROOT/"data"/"sim"/sim_dir
+    if sim_dir!=video and not reset and not (out/"hitl.db").exists():
+        raise SystemExit(f"--sim-dir {sim_dir}: {out/'hitl.db'} does not exist; run that simulation first")
+    tag=video if sim_dir==video else f"{sim_dir}+{video}"
     db_path=out/"hitl.db"; proto_dir=out/"prototypes"; cache_dir=out/"cache"
     if reset and out.exists(): shutil.rmtree(out)
     out.mkdir(parents=True,exist_ok=True)
@@ -120,24 +126,30 @@ def simulate(video: str,max_frames: int|None=None,reset=False):
             kind="confirm" if r["action"] in {"confirm","confirm_all"} else r["action"]
             clicks_by_type[kind]=clicks_by_type.get(kind,0)+int(r["n"])
         hidden_id=class_id_by_name.get(hidden)
-        noise=0; verified_count=0
+        # Verified labels and label noise per video (each label is checked against its own video's GT).
+        noise=0; verified_count=0; per_video={}
         if hidden_id:
-            rows=connection.execute("""SELECT l.class_id,d.bbox,f.image_path FROM label l JOIN detection d ON d.id=l.detection_id
-                                      JOIN frame f ON f.id=d.frame_id WHERE l.verified=1""").fetchall()
+            rows=connection.execute("""SELECT l.class_id,d.bbox,f.image_path,f.video FROM label l JOIN detection d ON d.id=l.detection_id
+                                      JOIN frame f ON f.id=d.frame_id WHERE l.verified=1 AND d.deleted=0""").fetchall()
+            dirs={}
             for row in rows:
                 verified_count+=1
-                truth=ground_truth_class_boxes(video_dir,{"image_path":row["image_path"]},names)
+                vdir=dirs.setdefault(row["video"],resolve_video(row["video"],config))
+                truth=ground_truth_class_boxes(vdir,{"image_path":row["image_path"]},names)
                 box=json.loads(row["bbox"] or "[]")
-                if not any(row["class_id"]==class_id_by_name.get(cls) and box_iou(box,gt)>.5 for cls,gt in truth): noise+=1
+                stats=per_video.setdefault(row["video"],{"verified_labels":0,"verified_new_class":0,"label_noise":0})
+                stats["verified_labels"]+=1; stats["verified_new_class"]+=int(row["class_id"]==hidden_id)
+                if not any(row["class_id"]==class_id_by_name.get(cls) and box_iou(box,gt)>.5 for cls,gt in truth):
+                    noise+=1; stats["label_noise"]+=1
         pending=[dict(r) for r in connection.execute("SELECT c.name,p.n_verified,p.trigger,p.time FROM pending_retrain p JOIN part_class c ON c.id=p.class_id")]
         summary={"video":video,"frames":len(timeline),"total_clicks":timeline[-1]["clicks_so_far"] if timeline else 0,
                  "clicks_by_type":clicks_by_type,"frames_n_verified_reached":milestones,"pending_retrains":pending,
-                 "verified_labels":verified_count,"label_noise":noise}
+                 "verified_labels":verified_count,"label_noise":noise,"sim_dir":sim_dir,"per_video":per_video}
         (ROOT/"data"/"sim").mkdir(exist_ok=True)
         import csv
-        with (ROOT/"data"/"sim"/f"{video}_timeline.csv").open("w",newline="") as stream:
+        with (ROOT/"data"/"sim"/f"{tag}_timeline.csv").open("w",newline="") as stream:
             writer=csv.DictWriter(stream,fieldnames=["frame","clicks_so_far","n_verified","class_status"]); writer.writeheader(); writer.writerows(timeline)
-        (ROOT/"data"/"sim"/f"{video}_summary.json").write_text(json.dumps(summary,indent=2))
+        (ROOT/"data"/"sim"/f"{tag}_summary.json").write_text(json.dumps(summary,indent=2))
         print(json.dumps(summary,indent=2)); return summary
     finally:
         inference.close(); connection.close()
@@ -146,6 +158,7 @@ def simulate(video: str,max_frames: int|None=None,reset=False):
 def main():
     parser=argparse.ArgumentParser(description=__doc__); parser.add_argument("--video",required=True)
     parser.add_argument("--max-frames",type=int); parser.add_argument("--reset",action="store_true")
-    args=parser.parse_args(); simulate(args.video,args.max_frames,args.reset)
+    parser.add_argument("--sim-dir",help="continue in data/sim/<SIM_DIR> (e.g. ezyZip-2) instead of data/sim/<video>")
+    args=parser.parse_args(); simulate(args.video,args.max_frames,args.reset,args.sim_dir)
 
 if __name__=="__main__": main()

@@ -1,0 +1,71 @@
+# BrickLoop — notes for Claude sessions
+
+Human-in-the-loop part detector for LEGO Technic parts. YOLO11m-seg (Ultralytics) + a novelty /
+instant-learning loop + retraining + a promotion gate. Days 1–2 (backend, dashboard, simulation)
+are done; Day 3 is the learning loop (dataset → Colab retrain → register → gate).
+
+## Rules
+- **Never modify `data/annotations/` or `data/weights/`** (read-only ground truth and models).
+  New retrained weights are downloaded into `data/weights/vN.pt` by the user, not by Claude.
+- **Never train on the Mac** (MPS training crashes). Training happens on Google Colab via
+  `notebooks/retrain_colab.ipynb`. Inference/evaluation on MPS is fine.
+- Ask before installing large packages.
+- Read README.md, config.yaml, core/, train/, scripts/, app/ before changing anything.
+
+## Stack
+Python, Ultralytics YOLO11m-seg + ByteTrack, FastSAM + colour-blob proposals, DINOv2-small + HSV
+embeddings, FAISS prototype memory, SQLite, Streamlit, PyTorch (MPS locally, CUDA on Colab), pytest.
+
+## Models and classes
+- `data/weights/m0.pt` = **M0**, 7 classes, trained WITHOUT `long_friction_pin_3L` (blue pin), which
+  plays the "new, unknown part". M0's class ids are shifted (ids ≥ 2 are one lower than below).
+- `data/weights/best.pt` = full 8-class model (reference only, not used in the loop).
+- `data/weights/vN.pt` = retrained 8-class candidates (v1 failed the gate: blue-pin recall 0.316).
+- 8-class order (always compare models **by class name**, never by id):
+  `friction_pin_2L, frictionless_pin_2L, long_friction_pin_3L, axle_pin_3L, L_beam_2x4_black,
+  L_beam_3x5_yellow, beam_1x7_yellow, beam_1x5_yellow`
+
+## Folders
+- `core/` — db.py (SQLite schema), infer.py (YOLO + tracking + blur + cache), embedder.py,
+  prototypes.py (FAISS memory), novelty.py (proposals → filters → novelty → clusters),
+  suggest.py (new-class suggestions), actions.py / corrections.py (label, confirm, relabel),
+  partA/ (reused Part A modules, e.g. `light_bg_aug.lighting`).
+- `app/dashboard.py` — Streamlit dashboard.
+- `train/` — build_dataset.py, gate.py, retrain.py (local training: do NOT use on the Mac).
+- `scripts/` — simulate_user.py, register_model.py, replay.py, seed_prototypes.py, plot_clicks.py, …
+- `notebooks/retrain_colab.ipynb` — Colab fine-tuning of m0.pt on a dataset zip.
+- `data/` (not in git): annotations/ (3 videos: ezyZip, ezyZip-2, ezyZip-3, YOLO polygon GT),
+  m0_dataset/ (M0's 7-class train/val; val = last 10% of each video), hitl.db (dashboard DB,
+  model_version registry), sim/ (simulation DBs), retrain/ (dataset snapshots + zips), gate/.
+
+## Held-out test frames (gate)
+Last 10% of each video: frame index > floor(0.9 · max index), from `data/annotations/<video>`.
+These frames are never trained on: build_dataset.py excludes them from new-class frames and replay.
+
+## How to run
+```bash
+streamlit run app/dashboard.py                                  # dashboard (M0 default)
+
+# simulated GT-guided user (isolated DB in data/sim/<sim-dir>/)
+python scripts/simulate_user.py --video ezyZip-2 --reset        # fresh sim DB
+python scripts/simulate_user.py --video ezyZip-3 --sim-dir ezyZip-2   # continue same DB/class/prototypes
+
+# build a retraining dataset (enforces >= 30 verified instances from >= 2 videos)
+python train/build_dataset.py --videos all --db data/sim/ezyZip-2/hitl.db --name v2_multi --zip
+#   -> data/retrain/v2_multi/ (+ manifest.json) and data/retrain/v2_multi.zip
+
+# train on Colab: upload the zip + m0.pt to My Drive, set ARCHIVE/OUT_NAME in the first code cell
+# of notebooks/retrain_colab.ipynb, run all, download vN.pt into data/weights/
+
+python scripts/register_model.py --weights data/weights/v2.pt --dataset data/retrain/v2_multi
+python train/gate.py --model data/weights/v2.pt --baseline data/weights/m0.pt   # needs registration
+
+pytest -q
+```
+
+## Gate (report section 17)
+- New class precision and recall ≥ 0.95 on held-out frames (also reported per video).
+- No old class drops > 2 points vs the M0 baseline (matched by name; M0 has no blue pin → n/a).
+- Confusion (new class ↔ other classes, misses excluded) < 2%.
+- Stability: passes on `gate_consecutive` (2) retrains in a row.
+- Data rule before training: ≥ 30 verified new-class instances from ≥ 2 videos.

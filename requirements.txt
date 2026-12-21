@@ -1,0 +1,19 @@
+# Core vision, inference, and dashboard dependencies
+numpy>=1.26
+opencv-python>=4.8
+Pillow>=10.0
+PyYAML>=6.0
+streamlit>=1.36
+
+# Model inference, embeddings, and training
+torch>=2.2
+torchvision>=0.17
+transformers>=4.40
+ultralytics>=8.2
+
+# Training reports and optional faster prototype search
+matplotlib>=3.8
+faiss-cpu>=1.8
+
+# Development and project tests
+pytest>=8.0
