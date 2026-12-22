@@ -333,6 +333,13 @@ if __name__ == "__main__":
     ap.add_argument("--max-background", type=int, default=30)
     ap.add_argument("--overwrite", action="store_true", help="--source live: rebuild an existing, never zipped/registered dataset")
     ap.add_argument("--min-test", type=int, default=None, help="--source live: human test instances per class (config live_test_target)")
+    ap.add_argument("--provisional-test", action="store_true",
+                    help="--source live: hold out whole sessions as a PROVISIONAL test set (human + propagated labels, "
+                         "never trained on) instead of requiring >= live_test_target human test instances")
+    ap.add_argument("--test-sessions", default=None,
+                    help="with --provisional-test: comma-separated sessions to hold out (default: chosen automatically)")
+    ap.add_argument("--provisional-max-sessions", type=int, default=3,
+                    help="with --provisional-test: most sessions the automatic choice may hold out")
     ap.add_argument("--videos", default="all", help="comma-separated video names or 'all'")
     ap.add_argument("--db", type=Path, default=ROOT / "data/sim/ezyZip-2/hitl.db")
     ap.add_argument("--name", default=None, help="dataset folder under data/retrain/, e.g. v2_multi")
@@ -351,7 +358,10 @@ if __name__ == "__main__":
                    a.classes.split(",") if a.classes else None, base_weights=a.base,
                    replay_n=a.replay if "--replay" in sys.argv else 250, val_frac=a.val_frac, oversample=a.oversample,
                    augment=not a.no_augment, max_background=a.max_background, seed=a.seed, make_zip=a.zip,
-                   check_only=a.check or not a.name, overwrite=a.overwrite, min_test=a.min_test)
+                   check_only=a.check or not a.name, overwrite=a.overwrite, min_test=a.min_test,
+                   provisional_test=a.provisional_test or bool(a.test_sessions),
+                   test_sessions=a.test_sessions.split(",") if a.test_sessions else None,
+                   provisional_max_sessions=a.provisional_max_sessions)
         sys.exit(0)
     if not a.name: ap.error("--name is required")
     build(a.db, ROOT / "data/retrain" / a.name, None if a.videos == "all" else a.videos.split(","), a.max_frames,

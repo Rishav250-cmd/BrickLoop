@@ -108,13 +108,70 @@ Output:
 - `data/retrain/<name>.zip`, to upload;
 - `data/retrain/<name>_live_test/`, the live test frames for the gate. These stay on the Mac and are **not** in the zip.
 
+### Live test split: Test review tab
+The gate needs **≥ 20 human-answered test instances per new class from ≥ 2 sessions** (`live_test_target`).
+`build_dataset.py --source live` refuses to build below that.
+
+Propagation never labels test frames, so open the dashboard's **Test review** tab:
+- **Progress table:** clean test instances per class and session, plus instances still waiting in blocked test
+  frames. Classes still short are highlighted.
+- **Queue:** the blocked test frames one at a time, with every object numbered (crop and suggested class).
+  Buttons: Confirm all, per object Confirm / Relabel / Not a part, Skip, Next.
+- **Move to test:** when a class cannot reach the target from the existing test frames, it suggests what to move
+  from train to test (`core/live_testset.py`):
+  - A **whole session**, when every class in it keeps ≥ 30 train instances from ≥ 2 other sessions. Camera
+    sessions are mostly static scenes, so only a separate session gives test frames that are not near-duplicates
+    of train.
+  - Otherwise a contiguous **time block** of key frames (never single frames), with a gap band around it and a
+    warning when its crops look like the train frames left in that session.
+
+Moved frames are locked (`split_locked = 2`) and lose their propagated labels. The best fix for a class seen in
+only two sessions is one more short recording with the part in a new position.
+
+An export locks its frames (`split_locked = 1`). Rebuild with `--overwrite`: this releases the old export's
+locks, and is refused if that dataset was zipped or a model was registered on it.
+
+### Provisional test mode (round live_gear1 / v5)
+**The live_gear1 / v5 round used a provisional test set.** The Test review was skipped, so the gate decided on
+labels that include propagated ones, not only human answers.
+
+```bash
+python train/build_dataset.py --source live --classes yellow_cap,black_gear,red_cylinder,yellow_pen,brown_cylinder \
+    --name live_gear1 --provisional-test --zip           # --test-sessions a,b to choose the sessions yourself
+```
+
+- **Hold-out:** whole sessions are held out as test (frame split `ptest`). They are never trained on, and no gap
+  band is needed. Their labels are human + propagated: propagation also writes on `ptest` frames.
+- **Session choice:** the fewest, most recent sessions that give every new class ≥ `live_test_target`
+  instances. The data rule must still pass on the remaining sessions. The output explains why fewer sessions
+  don't work.
+  - For live_gear1 that meant **3 sessions**: 20261222_122206, 20261222_151416 and 20261222_161856.
+  - Two sessions are not enough: yellow_cap, yellow_pen and brown_cylinder each appear in exactly 3 sessions, and
+    ≥ 2 of them must stay in train.
+- **Output:** two test folders.
+  - `<name>_live_test/`: human-verified ground truth. It holds the time-block test frames plus held-out frames
+    where every object was answered by a human.
+  - `<name>_provisional_test/`: the held-out sessions (human + propagated) plus the human test frames.
+  - Neither folder is in the zip.
+- **Gate:** it reports both tables and decides on the provisional one. It stores "PROVISIONAL pass/fail" in
+  `model_version.gate_result`.
+- **No auto-deploy:** a provisional PASS is not deployed. After checking the tables, run
+  `python train/gate.py --test live+heldout --model data/weights/v5b.pt --approve`, or use the **Approve** button
+  in Models. This sets AUTO, current_model and reload.flag.
+- **After the round:** the held-out sessions stay locked until the dataset is released (`--overwrite` of a
+  never-zipped dataset). Before the next promotion, build a human-verified test set (Test review, or a new
+  recording) and gate on that.
+
+Contact sheets for checking propagation: `python scripts/propagation_contact_sheets.py` writes
+`data/debug/propagation_check/<class>.jpg`.
+
 ## 3. Train on Colab (never on the Mac)
 
 Upload to the top level of My Drive:
 - `data/retrain/<name>.zip`
 - the model the camera runs now (config `current_model`, e.g. `data/weights/v4.pt`)
 
-Open `notebooks/retrain_live_colab.ipynb` and set the first cell: `ARCHIVE = '<name>.zip'`, `BASE = 'v4.pt'`, `OUT = 'v5'`.
+Open `notebooks/retrain_colab.ipynb` and set the first cell: `ARCHIVE = '<name>.zip'`, `BASE = 'v4.pt'`, `OUT = 'v5'`, and `NAMES` (the dataset's class order, printed by build_dataset).
 Then Runtime → Run all.
 
 It trains two candidates from the same base and data with seeds 0 and 1:

@@ -16,7 +16,7 @@ import numpy as np
 import streamlit as st
 from PIL import Image, ImageDraw
 
-from app import live_camera, live_retrain
+from app import live_camera, live_retrain, test_review
 from core.actions import defer_cluster, ignore_cluster, label_cluster
 from core.corrections import (confirm_detection, correct_detection, fix_similar, mark_missed,
                               similar_detections, undo_last_correction)
@@ -495,8 +495,8 @@ def main():
         model_version = -1
     else:
         model_version = int(model_row["id"])
-    live_tab, inbox_tab, review_tab, classes_tab, models_tab, camera_tab = st.tabs(
-        ["Live", "New parts", "Review", "Classes", "Models", "Live camera"])
+    live_tab, inbox_tab, review_tab, classes_tab, models_tab, camera_tab, test_tab = st.tabs(
+        ["Live", "New parts", "Review", "Classes", "Models", "Live camera", "Test review"])
     with live_tab:
         if model_version >= 0:
             _render_live(connection, config, video, model_version, model_name, memory, threshold)
@@ -512,6 +512,8 @@ def main():
         _render_models(connection)
     with camera_tab:
         live_camera.render(connection, config)
+    with test_tab:
+        test_review.render(connection, config)
 
 
 if __name__ == "__main__":

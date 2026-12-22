@@ -240,13 +240,13 @@ def _dataset_data_rule(weights_path, con):
 
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--model',required=True); p.add_argument('--baseline',default=None); p.add_argument('--test',choices=['heldout','live+heldout'],default='heldout'); p.add_argument('--test-dir',default=None); p.add_argument('--heldout-limit',type=int,default=None); p.add_argument('--device',default='mps'); p.add_argument('--imgsz',type=int,default=960); p.add_argument('--config',default='config.yaml'); p.add_argument('--db'); p.add_argument('--consecutive',type=int); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('--model',required=True); p.add_argument('--baseline',default=None); p.add_argument('--test',choices=['heldout','live+heldout'],default='heldout'); p.add_argument('--test-dir',default=None); p.add_argument('--heldout-limit',type=int,default=None); p.add_argument('--device',default='mps'); p.add_argument('--imgsz',type=int,default=960); p.add_argument('--config',default='config.yaml'); p.add_argument('--db'); p.add_argument('--consecutive',type=int); p.add_argument('--approve',action='store_true',help='live: deploy a PROVISIONAL pass'); a=p.parse_args()
     cfg=load_config(a.config); db=Path(a.db or cfg['db_path']); consecutive=a.consecutive or cfg.get('gate_consecutive',2)
     if a.test=='live+heldout':
         from train.gate_live import run
         cfg_file=Path(a.config); cfg_file=cfg_file if cfg_file.is_absolute() else ROOT/cfg_file
         db=db if db.is_absolute() else ROOT/db
-        run(a.model,a.baseline,db,cfg_file,a.test_dir,a.device,a.imgsz,consecutive,a.heldout_limit,cfg=cfg,
+        run(a.model,a.baseline,db,cfg_file,a.test_dir,a.device,a.imgsz,consecutive,a.heldout_limit,cfg=cfg,approve_pass=a.approve,
             thresholds=dict(min_precision=cfg.get('gate_new_precision',.95),min_recall=cfg.get('gate_new_recall',.95),
                             max_drop=cfg.get('gate_old_max_drop',.02),max_confusion=cfg.get('gate_max_confusion',.02)))
         return

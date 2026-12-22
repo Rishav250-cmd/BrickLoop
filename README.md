@@ -317,9 +317,22 @@ Retraining a new candidate:
 
 ```bash
 python train/build_dataset.py --videos all --db data/sim/ezyZip-2/hitl.db --name v3_clean --clean --replay 250 --zip
-# Colab: notebooks/retrain_colab.ipynb (ARCHIVE_NAME / OUT_NAME in the first cell) -> data/weights/vN.pt
+# Colab: notebooks/retrain_colab.ipynb (ARCHIVE / BASE / OUT / NAMES in the first cell) -> data/weights/vNa.pt, vNb.pt
 python scripts/register_model.py --weights data/weights/vN.pt --dataset data/retrain/v3_clean
 python train/gate.py --model data/weights/vN.pt --baseline data/weights/m0.pt   # PASS 2/2 -> AUTO + deploy
+```
+
+Live-camera retrain (docs/live_camera.md). **Round live_gear1 / v5 used a provisional test set:**
+- Three whole camera sessions were held out (never trained on). Their ground truth is human + propagated labels.
+- The gate decided on that table, with the human-only table reported alongside.
+- A provisional PASS deploys only after `train/gate.py ... --approve`.
+
+```bash
+python train/build_dataset.py --source live --classes yellow_cap,black_gear,red_cylinder,yellow_pen,brown_cylinder \
+    --name live_gear1 --provisional-test --zip
+# Colab: notebooks/retrain_colab.ipynb (BASE v4.pt) -> data/weights/v5a.pt, v5b.pt
+python scripts/register_model.py --weights data/weights/v5a.pt --dataset data/retrain/live_gear1 --parent current
+python train/gate.py --test live+heldout --model data/weights/v5a.pt          # then v5b; PROVISIONAL PASS -> --approve
 ```
 
 ### Architecture
