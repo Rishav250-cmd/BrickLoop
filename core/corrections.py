@@ -107,28 +107,38 @@ def correct_detection(connection, detection_id: int, *, kind: str, class_id: int
     return {"old_class":old,"new_class":class_id,"kind":kind}
 
 
-def mark_missed(connection, video: str, frame_idx: int, bbox, class_id: int, *, user="demo", config=None):
+def mark_missed(connection, video: str, frame_idx: int, bbox, class_id: int, *, user="demo", config=None,
+                polygon=None, embedding=None):
+    """Add a human box (optionally with a mask polygon and an embedding, which also becomes a prototype)."""
     config = config or load_config()
     frame = connection.execute("SELECT id FROM frame WHERE video=? AND frame_idx=?",(video,frame_idx)).fetchone()
     if frame is None: raise ValueError("Frame does not exist")
+    polygon_json=json.dumps(np.asarray(polygon,dtype=float).tolist()) if polygon is not None else None
     cur=connection.execute("""INSERT INTO detection(frame_id,track_id,class_id,confidence,bbox,polygon,model_version,source)
-                           VALUES (?,NULL,?,1.0,?,NULL,NULL,'human')""",(frame["id"],class_id,json.dumps(list(map(float,bbox)))))
+                           VALUES (?,NULL,?,1.0,?,?,NULL,'human')""",(frame["id"],class_id,json.dumps(list(map(float,bbox))),polygon_json))
     did=int(cur.lastrowid)
-    connection.execute("INSERT INTO label(detection_id,class_id,verified,user,hard_example) VALUES (?,?,1,?,1)",
-                       (did,class_id,user))
+    connection.execute("INSERT INTO label(detection_id,class_id,polygon,verified,user,hard_example) VALUES (?,?,?,1,?,1)",
+                       (did,class_id,polygon_json,user))
+    if embedding is not None:
+        vector=np.asarray(embedding,dtype=np.float32).reshape(-1)
+        connection.execute("INSERT OR REPLACE INTO detection_embedding(detection_id,dimension,vector) VALUES (?,?,?)",
+                           (did,vector.size,vector.tobytes()))
+        memory=_memory(config); memory.add(vector,int(class_id)); _save(memory,config)
     _record(connection,did,None,class_id,"missed",user,None)
     count=_recount(connection,class_id,config); connection.commit()
     log_event(connection,"missed",detection_id=did,class_id=class_id,n_items=1)
     return {"detection_id":did,"n_verified":count}
 
 
-def similar_detections(connection, detection_id: int, *, threshold=.85, limit=20):
+def similar_detections(connection, detection_id: int, *, threshold=.85, limit=20, video: str | None = None):
+    """Detections of the same class with embedding similarity >= threshold (optionally one video/session only)."""
     current=connection.execute("SELECT class_id FROM detection WHERE id=?",(detection_id,)).fetchone()
     vector=_embedding(connection,detection_id)
     if current is None or vector is None or current["class_id"] is None: return []
     rows=connection.execute("""SELECT d.id,e.dimension,e.vector FROM detection d
-                              JOIN detection_embedding e ON e.detection_id=d.id
-                              WHERE d.class_id=? AND d.id<>?""",(current["class_id"],detection_id)).fetchall()
+                              JOIN detection_embedding e ON e.detection_id=d.id JOIN frame f ON f.id=d.frame_id
+                              WHERE d.class_id=? AND d.id<>? AND (? IS NULL OR f.video=?)""",
+                            (current["class_id"],detection_id,video,video)).fetchall()
     scored=[]
     for row in rows:
         other=np.frombuffer(row["vector"],dtype=np.float32,count=row["dimension"])
@@ -138,8 +148,9 @@ def similar_detections(connection, detection_id: int, *, threshold=.85, limit=20
     return [did for _,did in sorted(scored,reverse=True)[:limit]]
 
 
-def fix_similar(connection, detection_id: int, class_id: int, *, user="demo", config=None):
-    ids=similar_detections(connection,detection_id)
+def fix_similar(connection, detection_id: int, class_id: int, *, user="demo", config=None, video: str | None = None,
+                ids: list[int] | None = None):
+    ids=similar_detections(connection,detection_id,video=video) if ids is None else ids
     for did in ids: correct_detection(connection,did,kind="relabel",class_id=class_id,user=user,config=config,log=False)
     log_event(connection,"bulk_fix",detection_id=detection_id,class_id=class_id,n_items=len(ids))
     return ids

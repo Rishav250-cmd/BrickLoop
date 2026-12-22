@@ -38,3 +38,25 @@ part_legend:
   L_beam_3x5_yellow: 2
   beam_1x7_yellow: 2
   beam_1x5_yellow: 3
+# Live camera (core/camera_worker.py)
+live_imgsz: 640
+live_conf: 0.5
+live_detect_every: 0      # 0 = auto: detect every N frames so the display stays >= live_target_fps
+live_target_fps: 5
+live_novelty: true        # key-frame novelty analysis in a background thread
+live_analyze_every: 1.0   # seconds between analysed key frames (sharp frames only)
+live_proposal_sources: [fastsam, blobs]
+live_track_conf: 0.1      # ByteTrack sees low-confidence boxes (track ids for clustering); display uses live_conf
+live_suppress_similarity: 0.85
+live_test_fraction: 0.2   # share of verified camera frames per class marked split='test'
+live_track_embed_ttl: 5.0 # re-embed a tracked model detection after this many seconds
+live_proposal_min_aspect: 1.0  # replay uses 1.1 (elongated parts); 1.0 lets round parts (gears) through
+# Live work area / background / shape filter (step L3)
+live_roi_min_inside: 0.7          # proposal centre inside the work area and >= 70% of its box inside
+live_min_side: 12                 # px, rotated min side of a proposal mask
+live_max_aspect: 8                # longer proposals only if they match a known class prototype
+live_min_solidity: 0.5            # mask area / convex hull
+live_background_similarity: 0.65  # novelty feature similarity to the learned empty scene (measured: background 0.64-0.80, new part <= 0.48)
+live_learn_interval: 0.4          # s between key frames while learning the background (8 key frames ~ 3 s)
+# Live camera work area per source, normalised [x1, y1, x2, y2] (set in the dashboard)
+live_roi: {}

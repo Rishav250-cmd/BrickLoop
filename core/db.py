@@ -102,6 +102,17 @@ CREATE TABLE IF NOT EXISTS pending_retrain (
     time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(class_id, trigger)
 );
+CREATE TABLE IF NOT EXISTS suppression (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    detection_id INTEGER REFERENCES detection(id) ON DELETE SET NULL,
+    class_id INTEGER REFERENCES part_class(id),
+    frame_id INTEGER REFERENCES frame(id) ON DELETE SET NULL,
+    bbox TEXT,
+    dimension INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1)),
+    time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS model_version (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_id INTEGER REFERENCES model_version(id),
@@ -163,6 +174,18 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
     correction_columns = {row[1] for row in connection.execute("PRAGMA table_info(correction)")}
     if "undone" not in correction_columns:
         connection.execute("ALTER TABLE correction ADD COLUMN undone INTEGER NOT NULL DEFAULT 0")
+    frame_columns = {row[1] for row in connection.execute("PRAGMA table_info(frame)")}
+    for column, ddl in (("source", "TEXT NOT NULL DEFAULT 'video'"), ("session", "TEXT"), ("captured_at", "TEXT"),
+                        ("hard_negative", "INTEGER NOT NULL DEFAULT 0"), ("split", "TEXT")):
+        if column not in frame_columns:  # live camera bookkeeping (core/live.py)
+            connection.execute(f"ALTER TABLE frame ADD COLUMN {column} {ddl}")
+    suppression_columns = {row[1] for row in connection.execute("PRAGMA table_info(suppression)")}
+    if "reason" not in suppression_columns:   # 'user' (Not a part) or 'background' (Learn background)
+        connection.execute("ALTER TABLE suppression ADD COLUMN reason TEXT NOT NULL DEFAULT 'user'")
+    if "source_key" not in suppression_columns:
+        connection.execute("ALTER TABLE suppression ADD COLUMN source_key TEXT")
+    if "session" not in label_columns:
+        connection.execute("ALTER TABLE label ADD COLUMN session TEXT")
     _ensure_pending_clusters(connection)
     for name, colour in KNOWN_CLASSES.items():
         connection.execute(

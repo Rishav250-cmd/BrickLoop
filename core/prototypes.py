@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -106,7 +107,7 @@ class PrototypeMemory:
 
     def remove_ignore(self, embedding, tolerance: float = 1e-5) -> bool:
         raw = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
-        if raw.shape[1] == self.dimension: raw = np.pad(raw, ((0,0),(0,24)))
+        if raw.shape[1] == self.dimension: raw = np.pad(raw, ((0,0),(0,self.ignore_dimension-self.dimension)))
         vector = raw / np.maximum(np.linalg.norm(raw,axis=1,keepdims=True),1e-12)
         for index, candidate in enumerate(self.ignored):
             if float(np.dot(candidate,vector[0])) >= 1.0-tolerance:
@@ -141,8 +142,11 @@ class PrototypeMemory:
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
         labels = np.asarray([f"{type(label).__name__}:{label}" for label in self.class_ids], dtype=str)
-        np.savez_compressed(target, dimension=self.dimension, embeddings=self.embeddings,
+        # write then rename: the live camera worker reloads this file while the dashboard saves it
+        tmp = target.with_name(f".{target.stem}.{os.getpid()}.tmp.npz")
+        np.savez_compressed(tmp, dimension=self.dimension, embeddings=self.embeddings,
                             labels=labels, ignored=self.ignored)
+        os.replace(tmp, target)
         return target
 
     @classmethod

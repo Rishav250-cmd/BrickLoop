@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import cv2
@@ -46,6 +47,10 @@ class NoveltyDetector:
             self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.state.setdefault("known_count_history", [])
         self.skip_counts = {"blur": 0, "known_drop": 0}
+        # optional extra proposal filter (live camera: work area, learned background, shape), with
+        # .geometry(proposals, image_shape) -> (kept, {reason: n}) before embedding and
+        # .feature(proposal) -> reason | None after embedding
+        self.proposal_gate = None
         self._upgrade_cluster_state()
 
     def _upgrade_cluster_state(self) -> None:
@@ -244,7 +249,7 @@ class NoveltyDetector:
             if not 300 <= area <= 15000:
                 continue
             aspect = max(bw, bh) / max(min(bw, bh), 1)
-            if aspect < 1.1 or aspect > 4.0:
+            if aspect < float(self.config.get("proposal_min_aspect", 1.1)) or aspect > float(self.config.get("proposal_max_aspect", 4.0)):
                 continue
             component = (labels[y:y + bh, x:x + bw] == idx).astype(np.uint8) * 255
             contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -281,7 +286,8 @@ class NoveltyDetector:
             aspect = max(x2 - x1, y2 - y1) / max(min(x2 - x1, y2 - y1), 1)
             polygon_area = abs(float(cv2.contourArea(np.asarray(proposal["polygon"], dtype=np.float32))))
             solidity = polygon_area / max(area, 1)
-            if (150 <= area <= frame_area * 0.05 and 1.1 <= aspect <= 4.0
+            if (150 <= area <= frame_area * 0.05
+                    and float(self.config.get("proposal_min_aspect", 1.1)) <= aspect <= float(self.config.get("proposal_max_aspect", 4.0))
                     and 0.35 <= solidity <= 0.95):
                 proposals.append(proposal)
         return proposals
@@ -411,13 +417,28 @@ class NoveltyDetector:
             connection.execute("UPDATE novel_cluster SET prototype_embedding_idx=? WHERE id=?",
                                (cluster["id"], cluster["id"]))
         else:
+            # a user answer (labelled/ignored) stored by another process is never overwritten
             connection.execute(
-                "UPDATE novel_cluster SET n_members=?, example_detection_ids=?, status=? WHERE id=?",
+                """UPDATE novel_cluster SET n_members=?, example_detection_ids=?,
+                   status=CASE WHEN status IN ('labelled','ignored') THEN status ELSE ? END WHERE id=?""",
                 (cluster["n_members"], examples, cluster["status"], cluster["id"]),
             )
+            row = connection.execute("SELECT status FROM novel_cluster WHERE id=?", (cluster["id"],)).fetchone()
+            if row is not None and row["status"] in {"labelled", "ignored"}:
+                cluster["status"] = row["status"]
         connection.commit()
 
     def _merge_state_clusters(self) -> None:
+        if self.persist:  # answers stored meanwhile by another process (live dashboard) are final
+            ids = [c["id"] for c in self.state["clusters"] if isinstance(c.get("id"), int) and c["id"] > 0
+                   and c.get("status") not in {"ignored", "labelled"}]
+            if ids:
+                rows = self.inference.connection.execute(
+                    f"SELECT id, status FROM novel_cluster WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+                final = {int(r["id"]): r["status"] for r in rows if r["status"] in {"ignored", "labelled"}}
+                for cluster in self.state["clusters"]:
+                    if cluster.get("id") in final:
+                        cluster["status"] = final[cluster["id"]]
         active = [c for c in self.state["clusters"] if c.get("status") not in {"ignored", "labelled"}]
         terminal = [c for c in self.state["clusters"] if c.get("status") in {"ignored", "labelled"}]
         merged = self.merge_clusters(active, similarity_threshold=0.8)
@@ -440,7 +461,9 @@ class NoveltyDetector:
     def _save_state(self) -> None:
         if self.persist:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(json.dumps(self.state), encoding="utf-8")
+            tmp = self.state_path.with_name(f".{self.state_path.name}.tmp")
+            tmp.write_text(json.dumps(self.state), encoding="utf-8")
+            os.replace(tmp, self.state_path)  # the dashboard reads this while the live worker writes it
 
     def process_frame(self, frame: dict, known_detections: list[dict] | None = None,
                       threshold: float | None = None) -> dict:
@@ -485,18 +508,30 @@ class NoveltyDetector:
                 proposals.append(proposal)
         containment_removed = len(proposal_candidates) - len(proposals)
         proposals = self.filter_proposals(proposals, known_detections, image.shape)
+        dropped: dict[str, int] = {}
+        if self.proposal_gate is not None:
+            proposals, dropped = self.proposal_gate.geometry(proposals, image.shape)
+            dropped = dict(dropped)
         self.last_proposals_after_filters = proposals
         boxes = [p["bbox"] for p in proposals]
         polygons = [p["polygon"] for p in proposals]
         embeddings = self.inference.embedder.embed_crops(image, boxes, polygons)
+        kept = []
         for proposal, vector in zip(proposals, embeddings):
             proposal["embedding"] = vector
             proposal["cluster_embedding"] = self._combined_feature(image, proposal, vector)
             proposal["max_similarity"] = self.prototypes.max_similarity_to_known(vector)
+            if self.proposal_gate is not None:
+                reason = self.proposal_gate.feature(proposal)
+                if reason:
+                    dropped[reason] = dropped.get(reason, 0) + 1
+                    continue
             proposal["suggestion"] = suggest_detection(
                 self.prototypes, vector, self.inference.connection,
                 threshold=float(self.config["suggest_threshold"]),
                 color_hint=self._colour_hint(image,proposal))
+            kept.append(proposal)
+        proposals = kept
         track_frame = []
         novel = []
         suggestions = []
@@ -514,6 +549,8 @@ class NoveltyDetector:
             proposal["track_id"] = track_id
             track_frame.append({"bbox": proposal["bbox"], "track_id": track_id})
             is_ignored = self.prototypes.is_ignored(proposal["cluster_embedding"], thr=0.80)
+            if is_ignored:
+                dropped["ignored"] = dropped.get("ignored", 0) + 1
             if proposal["max_similarity"] >= threshold or is_ignored:
                 continue
             detection_id = self._persist_detection(frame["frame_idx"], proposal_idx, proposal) if self.persist else None
@@ -568,6 +605,6 @@ class NoveltyDetector:
         return {"proposals": proposals, "novel": novel, "suggestions": suggestions,
                 "clusters": self.state["clusters"],
                 "proposal_counts": proposal_counts, "containment_removed": containment_removed,
-                "removed_by_containment": removed_by_containment,
+                "removed_by_containment": removed_by_containment, "dropped": dropped,
                 "skip_reason": None, "known_count": known_count,
                 "surfaced_count": len(surfaced), "pending_count": len(pending)}
