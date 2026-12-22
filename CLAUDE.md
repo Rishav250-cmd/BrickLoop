@@ -30,7 +30,9 @@ embeddings, FAISS prototype memory, SQLite, Streamlit, PyTorch (MPS locally, CUD
   prototypes.py (FAISS memory), novelty.py (proposals → filters → novelty → clusters),
   suggest.py (new-class suggestions), actions.py / corrections.py (label, confirm, relabel),
   partA/ (reused Part A modules, e.g. `light_bg_aug.lighting`).
-- `app/dashboard.py` — Streamlit dashboard.
+- `app/dashboard.py` — Streamlit dashboard; `app/live_camera.py` — its "Live camera" tab.
+  `core/camera_worker.py` — live camera worker process (tracking + key-frame novelty thread);
+  `core/live.py` — live actions (suppression, relabel to new name, missed part, splits); colours in `core/colors.py`.
 - `train/` — build_dataset.py, gate.py, retrain.py (local training: do NOT use on the Mac).
 - `scripts/` — simulate_user.py, register_model.py, replay.py, seed_prototypes.py, plot_clicks.py, …
 - `notebooks/retrain_colab.ipynb` — Colab fine-tuning of m0.pt on a dataset zip.
@@ -67,6 +69,14 @@ python scripts/run_demo.py --video ezyZip-2 --use-trained --device mps   # timel
 python scripts/prepare_live_demo.py        # live/final dashboard copies; see docs/demo_script.md
 # config overrides: BRICKLOOP_DB, BRICKLOOP_PROTOTYPES, BRICKLOOP_CACHE
 
+# live camera (own process; dashboard "Live camera" tab starts/stops it and shows data/live/latest/)
+python -m core.camera_worker --source 0                        # Mac camera (needs camera permission)
+python -m core.camera_worker --source data/annotations/ezyZip-2 --loop   # folder / video file / RTSP-HTTP URL
+#   writes data/live/latest/{frame.jpg,detections.json,status.json,keyframe.json} atomically; stop: Ctrl+C or data/live/stop.flag
+#   every live_analyze_every s a sharp key frame -> data/live/frames/<session>/ + DB (frame.source='camera',
+#   video 'camera-<session>'), novelty (FastSAM+blobs), suggestions, suppression; --analysis off|sync|thread
+#   it writes to config db_path (data/hitl.db) -> use BRICKLOOP_DB/PROTOTYPES/CACHE for experiments
+
 pytest -q
 ```
 
@@ -78,6 +88,11 @@ pytest -q
 - Data rule before training: ≥ 30 verified new-class instances from ≥ 2 videos.
 
 ## Known pitfalls
+- Live camera: the worker and the dashboard share the DB, prototypes.npz and novel_clusters.json across
+  processes. Writes are atomic (tmp + os.replace) and a stored labelled/ignored cluster status is never
+  overwritten by the novelty upsert; keep it that way when touching core/novelty.py or core/prototypes.py.
+- Live key frames (~1/s) are near-duplicates: labelling one cluster verifies every sighting (e.g. 98 labels
+  for 2 pins in 49 key frames), so n_verified / retrain triggers rise much faster than in replay.
 - `core/infer.py` `_persist`: if a frame already has detections (e.g. from another model in a copied
   DB), it only UPDATEs `class_id` by `embedding_idx`, leaving the old polygons. The ezyZip frames in
   `data/sim/ezyZip-2/hitl.db` carry best.pt polygons with M0 classes. build_dataset.py therefore takes

@@ -38,3 +38,16 @@ part_legend:
   L_beam_3x5_yellow: 2
   beam_1x7_yellow: 2
   beam_1x5_yellow: 3
+# Live camera (core/camera_worker.py)
+live_imgsz: 640
+live_conf: 0.5
+live_detect_every: 0      # 0 = auto: detect every N frames so the display stays >= live_target_fps
+live_target_fps: 5
+live_novelty: true        # key-frame novelty analysis in a background thread
+live_analyze_every: 1.0   # seconds between analysed key frames (sharp frames only)
+live_proposal_sources: [fastsam, blobs]
+live_track_conf: 0.1      # ByteTrack sees low-confidence boxes (track ids for clustering); display uses live_conf
+live_suppress_similarity: 0.85
+live_test_fraction: 0.2   # share of verified camera frames per class marked split='test'
+live_track_embed_ttl: 5.0 # re-embed a tracked model detection after this many seconds
+live_proposal_min_aspect: 1.0  # replay uses 1.1 (elongated parts); 1.0 lets round parts (gears) through
