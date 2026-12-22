@@ -176,7 +176,8 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
         connection.execute("ALTER TABLE correction ADD COLUMN undone INTEGER NOT NULL DEFAULT 0")
     frame_columns = {row[1] for row in connection.execute("PRAGMA table_info(frame)")}
     for column, ddl in (("source", "TEXT NOT NULL DEFAULT 'video'"), ("session", "TEXT"), ("captured_at", "TEXT"),
-                        ("hard_negative", "INTEGER NOT NULL DEFAULT 0"), ("split", "TEXT")):
+                        ("hard_negative", "INTEGER NOT NULL DEFAULT 0"), ("split", "TEXT"),
+                        ("roi", "TEXT"), ("split_locked", "INTEGER NOT NULL DEFAULT 0")):
         if column not in frame_columns:  # live camera bookkeeping (core/live.py)
             connection.execute(f"ALTER TABLE frame ADD COLUMN {column} {ddl}")
     suppression_columns = {row[1] for row in connection.execute("PRAGMA table_info(suppression)")}
@@ -186,6 +187,16 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
         connection.execute("ALTER TABLE suppression ADD COLUMN source_key TEXT")
     if "session" not in label_columns:
         connection.execute("ALTER TABLE label ADD COLUMN session TEXT")
+    if "source" not in label_columns:   # 'human' (verified answer) or 'propagated' (core/propagation.py)
+        connection.execute("ALTER TABLE label ADD COLUMN source TEXT NOT NULL DEFAULT 'human'")
+    if "propagated_from" not in label_columns:
+        connection.execute("ALTER TABLE label ADD COLUMN propagated_from INTEGER REFERENCES label(id) ON DELETE CASCADE")
+    connection.execute("""CREATE TABLE IF NOT EXISTS propagated_background (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        detection_id INTEGER NOT NULL REFERENCES detection(id) ON DELETE CASCADE,
+        from_correction INTEGER REFERENCES correction(id) ON DELETE CASCADE)""")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_label_detection ON label(detection_id)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_propbg_detection ON propagated_background(detection_id)")
     _ensure_pending_clusters(connection)
     for name, colour in KNOWN_CLASSES.items():
         connection.execute(
@@ -199,6 +210,23 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
     )
     connection.commit()
     return connection
+
+
+def canonical_class_name(name: str, existing=()) -> str:
+    """snake_case for user-entered class names ("Black Gear" -> black_gear, "Brown_Cylinder" -> brown_cylinder).
+    An existing class name matched exactly or case-insensitively (e.g. friction_pin_2L, L_beam_2x4_black) is
+    returned unchanged, so model class names keep their spelling."""
+    import re
+
+    raw = (name or "").strip()
+    existing = list(existing)
+    if raw in existing:
+        return raw
+    snake = re.sub(r"[^0-9A-Za-z]+", "_", raw).strip("_").lower()
+    for e in existing:
+        if e.lower() == snake or e.lower() == raw.lower():
+            return e
+    return snake
 
 
 def insert_row(connection: sqlite3.Connection, table: str, values: dict[str, Any]) -> int:

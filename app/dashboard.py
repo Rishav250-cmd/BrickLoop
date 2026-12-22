@@ -16,7 +16,7 @@ import numpy as np
 import streamlit as st
 from PIL import Image, ImageDraw
 
-from app import live_camera
+from app import live_camera, live_retrain
 from core.actions import defer_cluster, ignore_cluster, label_cluster
 from core.corrections import (confirm_detection, correct_detection, fix_similar, mark_missed,
                               similar_detections, undo_last_correction)
@@ -506,7 +506,9 @@ def main():
         _render_review(connection, config, video, model_version, model_name, memory)
     with classes_tab:
         _render_classes(connection)
+        live_retrain.render_classes_live(connection, config)
     with models_tab:
+        live_retrain.render_models_live(connection, config)
         _render_models(connection)
     with camera_tab:
         live_camera.render(connection, config)

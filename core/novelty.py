@@ -538,6 +538,9 @@ class NoveltyDetector:
         frame_gt = []
         for proposal_idx, proposal in enumerate(proposals):
             if proposal.get("suggestion"):
+                # suggestions are tracked across key frames too (track propagation, core/propagation.py)
+                proposal["track_id"] = self._assign_track(proposal, known_detections)
+                track_frame.append({"bbox": proposal["bbox"], "track_id": proposal["track_id"]})
                 did=self._persist_detection(frame["frame_idx"],proposal_idx,proposal,
                                             proposal["suggestion"]["class_id"],"few-shot") if self.persist else None
                 proposal["detection_id"]=did

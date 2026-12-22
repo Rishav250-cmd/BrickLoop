@@ -325,9 +325,17 @@ def zip_dataset(ds: Path) -> Path:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--source", choices=["video", "live"], default="video",
+                    help="video: simulated/replay labels (Day 3); live: camera key-frame labels (train/live_dataset.py)")
+    ap.add_argument("--classes", default=None, help="--source live: comma-separated LABELLED/LEARNING classes (default all)")
+    ap.add_argument("--base", type=Path, default=None, help="--source live: base model (default config current_model)")
+    ap.add_argument("--check", action="store_true", help="--source live: only report the clean-frame rule and data rule")
+    ap.add_argument("--max-background", type=int, default=30)
+    ap.add_argument("--overwrite", action="store_true", help="--source live: rebuild an existing, never zipped/registered dataset")
+    ap.add_argument("--min-test", type=int, default=None, help="--source live: human test instances per class (config live_test_target)")
     ap.add_argument("--videos", default="all", help="comma-separated video names or 'all'")
     ap.add_argument("--db", type=Path, default=ROOT / "data/sim/ezyZip-2/hitl.db")
-    ap.add_argument("--name", required=True, help="dataset folder under data/retrain/, e.g. v2_multi")
+    ap.add_argument("--name", default=None, help="dataset folder under data/retrain/, e.g. v2_multi")
     ap.add_argument("--max-frames", type=int, default=80); ap.add_argument("--max-share", type=float, default=.5)
     ap.add_argument("--val-frac", type=float, default=.15); ap.add_argument("--oversample", type=int, default=2)
     ap.add_argument("--no-augment", action="store_true"); ap.add_argument("--replay", type=int, default=120)
@@ -336,6 +344,16 @@ if __name__ == "__main__":
     ap.add_argument("--tolerate-missing", type=int, default=0, help="with --clean: allow this many known parts missed by M0")
     ap.add_argument("--replay-mode", choices=["spread", "random"], default="spread")
     a = ap.parse_args()
+    if a.source == "live":
+        from train.live_dataset import build_live
+        live_db = a.db if "--db" in sys.argv else ROOT / load_config()["db_path"]
+        build_live(live_db, ROOT / "data/retrain" / (a.name or "live_check"),
+                   a.classes.split(",") if a.classes else None, base_weights=a.base,
+                   replay_n=a.replay if "--replay" in sys.argv else 250, val_frac=a.val_frac, oversample=a.oversample,
+                   augment=not a.no_augment, max_background=a.max_background, seed=a.seed, make_zip=a.zip,
+                   check_only=a.check or not a.name, overwrite=a.overwrite, min_test=a.min_test)
+        sys.exit(0)
+    if not a.name: ap.error("--name is required")
     build(a.db, ROOT / "data/retrain" / a.name, None if a.videos == "all" else a.videos.split(","), a.max_frames,
           a.max_share, a.val_frac, a.oversample, not a.no_augment, a.replay, a.seed, a.zip, a.clean,
           a.tolerate_missing, a.replay_mode)

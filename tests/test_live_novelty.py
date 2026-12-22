@@ -163,14 +163,15 @@ def test_not_a_part_suppresses_model_detection_on_next_frames(live_env):
     assert con.execute("SELECT hard_negative FROM frame WHERE id=?", (result["hard_negative_frame"],)).fetchone()[0] == 0
 
 
-def test_assign_splits_marks_one_in_five_frames_test(tmp_path):
+def test_assign_splits_holds_out_a_time_block(tmp_path):
     from core.live import assign_splits
 
     con = init_db(tmp_path / "db.sqlite")
     class_id = con.execute("SELECT id FROM part_class WHERE name='axle_pin_3L'").fetchone()[0]
-    for i in range(10):
-        frame_id = con.execute("""INSERT INTO frame(video, frame_idx, image_path, source, session)
-                                  VALUES ('camera-s1', ?, 'x.jpg', 'camera', 's1')""", (i,)).lastrowid
+    for i in range(10):   # key frames 1 s apart
+        frame_id = con.execute("""INSERT INTO frame(video, frame_idx, image_path, source, session, captured_at)
+                                  VALUES ('camera-s1', ?, 'x.jpg', 'camera', 's1', ?)""",
+                               (i, f"2026-12-22T12:00:{i:02d}")).lastrowid
         for _ in range(2):  # two parts per frame: the split is per frame
             did = con.execute("""INSERT INTO detection(frame_id, class_id, confidence, source)
                                  VALUES (?, ?, 0.9, 'model')""", (frame_id, class_id)).lastrowid
@@ -181,10 +182,16 @@ def test_assign_splits_marks_one_in_five_frames_test(tmp_path):
     con.execute("INSERT INTO label(detection_id, class_id, verified) VALUES (?, ?, 1)", (did, class_id))
     con.commit()
 
-    assert assign_splits(con, 0.2) == {"train": 8, "test": 2}
+    # last 20% (2 frames) form one contiguous test block; the 2 key frames before it (gap 2 s) are unused
+    assert assign_splits(con, 0.2, gap_s=2.0) == {"train": 6, "test": 2, "gap": 2}
     splits = [r[0] for r in con.execute("SELECT split FROM frame WHERE source='camera' ORDER BY frame_idx")]
-    assert splits.count("test") == 2 and splits[4] == "test" and splits[9] == "test"
+    assert splits == ["train"] * 6 + ["gap"] * 2 + ["test"] * 2
     assert con.execute("SELECT split FROM frame WHERE video='ezyZip'").fetchone()[0] is None  # replay untouched
     assert {r[0] for r in con.execute("""SELECT l.session FROM label l JOIN detection d ON d.id=l.detection_id
                                          JOIN frame f ON f.id=d.frame_id WHERE f.source='camera'""")} == {"s1"}
-    assert assign_splits(con, 0.2) == {"train": 0, "test": 0}  # idempotent
+    assert assign_splits(con, 0.2, gap_s=2.0) == {"train": 6, "test": 2, "gap": 2}  # stable
+    # an exported frame keeps its split even when later labels move the test block
+    con.execute("UPDATE frame SET split_locked=1 WHERE frame_idx=9")
+    con.commit()
+    assert assign_splits(con, 0.5, gap_s=0.0)["test"] == 5
+    assert con.execute("SELECT split FROM frame WHERE frame_idx=9").fetchone()[0] == "test"

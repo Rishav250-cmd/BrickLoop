@@ -50,8 +50,8 @@ def _set_verified_label(connection, detection_id, class_id, user, hard_example=F
     row = connection.execute("SELECT polygon FROM detection WHERE id=?", (detection_id,)).fetchone()
     connection.execute("UPDATE detection SET class_id=? WHERE id=?", (class_id,detection_id))
     existing=connection.execute("SELECT id FROM label WHERE detection_id=? ORDER BY id DESC LIMIT 1",(detection_id,)).fetchone()
-    if existing:
-        connection.execute("UPDATE label SET class_id=?,polygon=?,verified=1,user=?,hard_example=? WHERE id=?",
+    if existing:  # a propagated label becomes the human answer (source/propagated_from reset)
+        connection.execute("UPDATE label SET class_id=?,polygon=?,verified=1,user=?,hard_example=?,source='human',propagated_from=NULL WHERE id=?",
                            (class_id,row["polygon"] if row else None,user,int(hard_example),existing["id"]))
     else:
         connection.execute("INSERT INTO label(detection_id,class_id,polygon,verified,user,hard_example) VALUES (?,?,?,?,?,?)",
@@ -177,7 +177,15 @@ def undo_last_correction(connection, *, user="demo", config=None):
             if vector is not None: memory.add(vector,int(row["old_class"]))
             _recount(connection,int(row["old_class"]),config)
         if row["new_class"] is not None: _recount(connection,int(row["new_class"]),config)
-    connection.execute("UPDATE correction SET undone=1 WHERE id=?",(row["id"],)); connection.commit()
+    connection.execute("UPDATE correction SET undone=1 WHERE id=?",(row["id"],))
+    if did is not None:   # undo removes what the answer propagated (core/propagation.py)
+        connection.execute("DELETE FROM propagated_background WHERE from_correction=?",(row["id"],))
+        connection.execute("""DELETE FROM label WHERE source='propagated' AND propagated_from IN
+                              (SELECT id FROM label WHERE detection_id=?)""",(did,))
+    connection.commit()
     _save(memory,config)
+    if did is not None:
+        from core.propagation import propagate_for_detection
+        propagate_for_detection(connection,did,config)
     log_event(connection,"undo",detection_id=did,class_id=row["old_class"],n_items=1)
     return True

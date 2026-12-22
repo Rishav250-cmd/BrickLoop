@@ -272,7 +272,7 @@ def draw(frame: np.ndarray, detections: list[dict], counts: dict[str, int], fps:
         cv2.putText(out, "work area", (x1 + 4, y2 - 6), cv2.FONT_HERSHEY_SIMPLEX, scale * 0.5, (255, 255, 0), 1, cv2.LINE_AA)
 
     # legend: counts per class
-    header = f"{model_name}  {fps:4.1f} fps" + ("  (tracking)" if stale else "")
+    header = f"model {model_name}  {fps:4.1f} fps" + ("  (tracking)" if stale else "")
     lines = [(header, (255, 255, 255))] + ([(info, (255, 255, 255))] if info else [])
     n_header = len(lines)
     lines += [(f"{name}: {n}", color_for(name)) for name, n in sorted(counts.items())]
@@ -467,6 +467,34 @@ class Analyzer:
             self._track_vectors = {k: v for k, v in self._track_vectors.items() if now - v[1] < 30}
         return vectors
 
+    def swap_model(self, model, weights_path: Path) -> None:
+        """Hot model swap (deploy/rollback): applied in the analysis thread before its next key frame."""
+        self._pending_model = (model, Path(weights_path))
+
+    def _apply_model_swap(self) -> None:
+        pending = getattr(self, "_pending_model", None)
+        if pending is None:
+            return
+        self._pending_model = None
+        from core.live import ensure_model_classes
+
+        model, weights = pending
+        inference = self.inference
+        inference.model, inference.weights_path, inference.names = model, str(weights), model.names
+        row = self.connection.execute("SELECT id FROM model_version WHERE weights_path=? ORDER BY id DESC LIMIT 1",
+                                      (str(weights),)).fetchone()
+        if row is None:
+            cursor = self.connection.execute(
+                "INSERT INTO model_version(parent_id, weights_path, metrics_json, gate_result) VALUES (NULL, ?, ?, 'not-evaluated')",
+                (str(weights), json.dumps({"version": weights.stem})))
+            self.connection.commit()
+            inference.model_version_id = int(cursor.lastrowid)
+        else:
+            inference.model_version_id = int(row["id"])
+        ensure_model_classes(self.connection, model.names.values())
+        self.class_ids = {r["name"]: int(r["id"]) for r in self.connection.execute("SELECT id, name FROM part_class")}
+        self._track_vectors, self.suppressed_tracks = {}, set()   # new model -> new ByteTrack ids
+
     def start_learning(self, keyframes: int) -> None:
         self.learned = {"features": 0, "detections": 0}
         self._learned_vectors: list[np.ndarray] = []
@@ -486,6 +514,7 @@ class Analyzer:
         self.background_frames.mkdir(parents=True, exist_ok=True)
         path = self.background_frames / f"{self.session}_{job['frame_idx']:06d}.jpg"
         cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        path.with_suffix(".json").write_text(json.dumps({"roi": self.gate.roi, "session": self.session}))
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         self.detector._known_for_proposals = []
         proposals = self.detector._propose({"frame_idx": f"bg_{self.session}_{job['frame_idx']}",
@@ -529,6 +558,7 @@ class Analyzer:
     def process(self, job: dict) -> dict:
         from core.live import centre_inside, roi_pixels, suppressed_mask
 
+        self._apply_model_swap()
         if self.learning_remaining > 0:
             return self._learn(job)
         t0 = time.perf_counter()
@@ -537,10 +567,11 @@ class Analyzer:
         path = self.frames_dir / f"{frame_idx:06d}.jpg"
         cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 90])
         con = self.connection
-        con.execute("""INSERT OR IGNORE INTO frame(video, frame_idx, image_path, blur_score, source, session, captured_at)
-                       VALUES (?, ?, ?, ?, 'camera', ?, ?)""",
+        con.execute("""INSERT OR IGNORE INTO frame(video, frame_idx, image_path, blur_score, source, session, captured_at, roi)
+                       VALUES (?, ?, ?, ?, 'camera', ?, ?, ?)""",
                     (self.video, frame_idx, str(path), blur, self.session,
-                     datetime.fromtimestamp(job["time"]).isoformat(timespec="milliseconds")))
+                     datetime.fromtimestamp(job["time"]).isoformat(timespec="milliseconds"),
+                     json.dumps(self.gate.roi) if self.gate.roi else None))  # work area -> dataset crop
         frame_id = int(con.execute("SELECT id FROM frame WHERE video=? AND frame_idx=?",
                                    (self.video, frame_idx)).fetchone()["id"])
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -670,6 +701,9 @@ def run(args, config: dict) -> int:
     roi = fixed_roi or get_roi(key, config)
     config_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
     requests_path = out / "requests" / "learn_background.json"
+    reload_flag = out / "reload.flag"
+    reload_flag.unlink(missing_ok=True)
+    follow_config = not args.weights           # explicit --weights: only reload.flag can change the model
 
     analyzer = None
     if analysis == "off":
@@ -722,13 +756,42 @@ def run(args, config: dict) -> int:
             if t0 - last_control > 0.5:
                 debug = bool(_read_json(control_path).get("debug", args.debug))
                 last_control = t0
-                if not fixed_roi and CONFIG_PATH.exists() and CONFIG_PATH.stat().st_mtime != config_mtime:
-                    config_mtime = CONFIG_PATH.stat().st_mtime   # work area changed in the dashboard
+                new_weights = None
+                swapped = None
+                if CONFIG_PATH.exists() and CONFIG_PATH.stat().st_mtime != config_mtime:
+                    config_mtime = CONFIG_PATH.stat().st_mtime   # work area or deployed model changed
                     from core.config import load_config as _load_config
-                    roi = get_roi(key, _load_config())
-                    if analyzer is not None:
-                        analyzer.gate.roi = roi
-                    print(f"[camera] work area {roi}", flush=True)
+                    fresh = _load_config()
+                    if not fixed_roi and get_roi(key, fresh) != roi:
+                        roi = get_roi(key, fresh)
+                        if analyzer is not None:
+                            analyzer.gate.roi = roi
+                        print(f"[camera] work area {roi}", flush=True)
+                    if follow_config and resolve_model_path(None, fresh) != model_path:
+                        new_weights = resolve_model_path(None, fresh)
+                if reload_flag.exists():
+                    request = _read_json(reload_flag)
+                    reload_flag.unlink(missing_ok=True)
+                    from core.config import load_config as _load_config
+                    new_weights = resolve_model_path(request.get("weights"), _load_config())
+                if new_weights is not None and new_weights != model_path:
+                    if not new_weights.exists():
+                        print(f"[camera] reload skipped: {new_weights} not found", flush=True)
+                    else:
+                        from ultralytics import YOLO
+                        try:
+                            swapped = YOLO(str(new_weights))
+                            swapped.predict(np.zeros((imgsz, imgsz, 3), np.uint8), imgsz=imgsz, device=device, verbose=False)
+                        except Exception as exc:              # keep running the old model
+                            print(f"[camera] reload of {new_weights} failed, keeping {model_path.name}: {exc}", flush=True)
+                            swapped = None
+                    if new_weights.exists() and swapped is not None:
+                        model, model_path, model_name = swapped, new_weights, new_weights.stem
+                        names = {int(k): v for k, v in model.names.items()}
+                        tracked = []
+                        if analyzer is not None:
+                            analyzer.swap_model(model, model_path)
+                        print(f"[camera] model reloaded: {model_path.name} ({len(names)} classes)", flush=True)
                 if analyzer is not None and requests_path.exists():
                     request = _read_json(requests_path)
                     requests_path.unlink(missing_ok=True)

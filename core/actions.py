@@ -69,7 +69,8 @@ def label_cluster(connection: sqlite3.Connection, cluster_id: int, video: str, *
     if class_id is None:
         if not new_class_name or not new_class_name.strip():
             raise ValueError("Enter a class name or select an existing class")
-        class_name = new_class_name.strip()
+        from core.db import canonical_class_name
+        class_name = canonical_class_name(new_class_name, [r[0] for r in connection.execute("SELECT name FROM part_class")])
         existing = connection.execute("SELECT id FROM part_class WHERE name=?", (class_name,)).fetchone()
         if existing:
             class_id = int(existing["id"])
@@ -95,8 +96,9 @@ def label_cluster(connection: sqlite3.Connection, cluster_id: int, video: str, *
             continue
         connection.execute("UPDATE detection SET class_id=? WHERE id=?", (class_id, detection_id))
         exists = connection.execute(
-            "SELECT id FROM label WHERE detection_id=? AND class_id=?", (detection_id, class_id)
-        ).fetchone()
+            "SELECT id FROM label WHERE detection_id=? AND class_id=? AND COALESCE(source,'human')='human'",
+            (detection_id, class_id)).fetchone()
+        connection.execute("DELETE FROM label WHERE detection_id=? AND source='propagated'", (detection_id,))
         if exists is None:
             connection.execute(
                 """INSERT INTO label(detection_id, class_id, polygon, verified, user)
