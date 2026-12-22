@@ -107,7 +107,10 @@ def _classes(connection):
 
 
 def _after_action(connection, message: str | None = None) -> None:
+    from core.propagation import propagate
+
     live.assign_splits(connection)
+    propagate(connection)          # carry the answer along its track (~0.2 s for all sessions)
     if message:
         st.session_state["camera_message"] = message
     st.rerun()
@@ -518,7 +521,8 @@ def _pending(db_path: str, cache_dir: str, prototypes_dir: str, stamp: tuple) ->
 def _pending_stamp(connection, config) -> tuple:
     q = lambda sql: connection.execute(sql).fetchone()[0]
     proto = Path(config["prototypes_dir"]) / "prototypes.npz"
-    return (q("SELECT COUNT(*) FROM frame WHERE source='camera'"), q("SELECT COUNT(*) FROM label"),
+    return (q("SELECT COUNT(*) FROM frame WHERE source='camera'"),
+            q("SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) || ':' || SUM(verified) FROM label WHERE COALESCE(source,'human')='human'"),
             q("SELECT COUNT(*) || ':' || COALESCE(SUM(undone), 0) FROM correction"),
             q("SELECT group_concat(id || status) FROM novel_cluster"), q("SELECT COUNT(*) FROM detection WHERE deleted=0"),
             proto.stat().st_mtime if proto.exists() else 0)

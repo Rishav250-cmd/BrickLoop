@@ -331,6 +331,8 @@ if __name__ == "__main__":
     ap.add_argument("--base", type=Path, default=None, help="--source live: base model (default config current_model)")
     ap.add_argument("--check", action="store_true", help="--source live: only report the clean-frame rule and data rule")
     ap.add_argument("--max-background", type=int, default=30)
+    ap.add_argument("--overwrite", action="store_true", help="--source live: rebuild an existing, never zipped/registered dataset")
+    ap.add_argument("--min-test", type=int, default=None, help="--source live: human test instances per class (config live_test_target)")
     ap.add_argument("--videos", default="all", help="comma-separated video names or 'all'")
     ap.add_argument("--db", type=Path, default=ROOT / "data/sim/ezyZip-2/hitl.db")
     ap.add_argument("--name", default=None, help="dataset folder under data/retrain/, e.g. v2_multi")
@@ -349,7 +351,7 @@ if __name__ == "__main__":
                    a.classes.split(",") if a.classes else None, base_weights=a.base,
                    replay_n=a.replay if "--replay" in sys.argv else 250, val_frac=a.val_frac, oversample=a.oversample,
                    augment=not a.no_augment, max_background=a.max_background, seed=a.seed, make_zip=a.zip,
-                   check_only=a.check or not a.name)
+                   check_only=a.check or not a.name, overwrite=a.overwrite, min_test=a.min_test)
         sys.exit(0)
     if not a.name: ap.error("--name is required")
     build(a.db, ROOT / "data/retrain" / a.name, None if a.videos == "all" else a.videos.split(","), a.max_frames,

@@ -28,6 +28,30 @@ placement or lighting: that is what makes the test split mean something.
   - A known-class detection that matches a "Not a part" (e.g. the rail bolt detected as `frictionless_pin_2L`)
     becomes a hard negative instead of a training label.
 
+### Track propagation: one answer labels the whole track
+Every confirm, label, relabel or "Not a part" is carried to the same object on the neighbouring key frames of
+the session, forward and backward (core/propagation.py). The walk stops at any of these:
+- a gap of more than 2 key frames without a match, or more than 6 s between matches;
+- box IoU < 0.3 with the object's previous position (a detection with the same stored track id is preferred);
+- DINOv2 similarity < 0.85 to the answered crop;
+- a different human answer on the way.
+
+When two answers reach the same object, the nearer one wins.
+
+Propagated labels are stored as `label.source='propagated'` (`verified=0`), with `propagated_from` = the human
+label; propagated "Not a part" goes to `propagated_background`.
+- They count for training and the data rule.
+- They are written on train frames only: the gate's test split stays human-verified.
+- Undoing an answer removes what it propagated.
+- They are recomputed (in under 0.2 s) after every answer in the Live camera tab and at every export, so
+  they apply retroactively.
+
+New parts have no ByteTrack id, because ByteTrack only tracks classes the model knows. Their tracks are followed
+by IoU between key frames, and suggestions now get a novelty track id.
+
+Class names typed by the user are stored in snake_case (`core.db.canonical_class_name`). Rename older ones
+with `python scripts/rename_classes.py`.
+
 ### Train / test split (automatic)
 Within each session, for each class, the last 20% of the key frames it appears in form one contiguous
 **test block** (`live_test_fraction`). Key frames within 3 s of a block (`live_split_gap_s`) are **gap**

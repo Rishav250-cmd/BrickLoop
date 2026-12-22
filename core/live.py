@@ -38,7 +38,9 @@ def camera_video(session: str) -> str:
 # ---------------------------------------------------------------- classes
 def class_id_for(connection: sqlite3.Connection, name: str, *, create_status: str = "LABELLED") -> int:
     """Existing class id by name, or a new class (LABELLED by default) for a new name."""
-    name = name.strip()
+    from core.db import canonical_class_name
+
+    name = canonical_class_name(name, [r[0] for r in connection.execute("SELECT name FROM part_class")])
     if not name:
         raise ValueError("Enter a class name")
     row = connection.execute("SELECT id FROM part_class WHERE name=?", (name,)).fetchone()
@@ -275,6 +277,8 @@ def answer_pending_frame(connection: sqlite3.Connection, blockers: list[dict], a
             done["not_a_part"] += 1
     else:
         raise ValueError(f"unknown action {action}")
+    from core.propagation import propagate
+    done["propagation"] = propagate(connection, config=config)   # the answers travel along their tracks
     return done
 
 
@@ -370,7 +374,7 @@ def check_live_data_rule(per_session_train: dict[str, int], min_instances: int |
     sessions = sorted(s for s, n in per_session_train.items() if n > 0)
     missing = []
     if total < min_instances:
-        missing.append(f"{min_instances - total} more verified train instances ({total}/{min_instances})")
+        missing.append(f"{min_instances - total} more train instances ({total}/{min_instances})")
     if len(sessions) < min_sessions:
         missing.append(f"labels from {min_sessions - len(sessions)} more session(s) ({len(sessions)}/{min_sessions})")
     return {"passed": not missing, "missing": missing, "reasons": missing, "instances": total,

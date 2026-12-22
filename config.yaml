@@ -64,3 +64,5 @@ live_roi: {}
 live_split_gap_s: 3.0             # s around a test block that are neither trained nor tested
 live_min_instances: 30            # data rule per new class: verified TRAIN instances ...
 live_min_sessions: 2              # ... from at least this many camera sessions
+live_test_target: 20               # gate: human-answered live test instances per new class (from >= live_min_sessions)
+live_test_block_max: 40            # longest train block (key frames) the Test review tab moves to test at once

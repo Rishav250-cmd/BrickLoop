@@ -109,6 +109,11 @@ pytest -q
   (session JSON + DB example ids) and proposals/unverified detections matching the ignore memory (0.80) are
   background. v4 detects the conveyor rail bolt as frictionless_pin_2L: such matches become hard negatives.
   Pending answers (Live camera tab) = train/live_dataset.pending_frames + core/live.answer_pending_frame.
+- Track propagation (core/propagation.py): label.source='propagated' (verified=0, propagated_from -> human label,
+  ON DELETE CASCADE) + propagated_background; derived data, recomputed by propagate() (dashboard actions, export,
+  undo). Count for training/data rule, never written on test/gap frames. Human counts (n_verified, verified=1)
+  exclude them. AUTO detections overlapping a human/propagated label of another class get no label.
+- User class names are snake_case (core.db.canonical_class_name; scripts/rename_classes.py).
 - Live key frames (~1/s) are near-duplicates: labelling one cluster verifies every sighting (e.g. 98 labels
   for 2 pins in 49 key frames), so n_verified / retrain triggers rise much faster than in replay.
 - `core/infer.py` `_persist`: if a frame already has detections (e.g. from another model in a copied

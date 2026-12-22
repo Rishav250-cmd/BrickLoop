@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 from core.config import load_config  # noqa: E402
 from core.live import assign_splits, check_live_data_rule, suppressed_mask  # noqa: E402
+from core.propagation import box_iou  # noqa: E402
 from train.build_dataset import allocate, spread, yolo_line, zip_dataset  # noqa: E402
 from train.gate import frame_index, heldout_cutoff  # noqa: E402
 
@@ -47,8 +48,8 @@ def class_list(base_names: list[str], new_classes: list[str]) -> list[str]:
 
 
 # ---------------------------------------------------------------- clean-frame rule
-def _polygon(row) -> np.ndarray:
-    for value in (row["label_polygon"], row["polygon"]):
+def _polygon(row, propagated: bool = False) -> np.ndarray:
+    for value in ((_get(row, "prop_polygon") if propagated else row["label_polygon"]), row["polygon"]):
         if value:
             pts = np.asarray(json.loads(value), dtype=np.float32)
             if pts.size >= 6:
@@ -60,9 +61,12 @@ def _polygon(row) -> np.ndarray:
 def frame_objects(con: sqlite3.Connection, frame_id: int) -> list[sqlite3.Row]:
     return con.execute(
         """SELECT d.id, d.class_id, d.confidence, d.bbox, d.polygon, d.source, c.name, c.status,
-                  (SELECT l.class_id FROM label l WHERE l.detection_id=d.id AND l.verified=1 ORDER BY l.id DESC LIMIT 1) AS label_class,
-                  (SELECT l.polygon FROM label l WHERE l.detection_id=d.id AND l.verified=1 ORDER BY l.id DESC LIMIT 1) AS label_polygon,
+                  (SELECT l.class_id FROM label l WHERE l.detection_id=d.id AND l.verified=1 AND COALESCE(l.source,'human')='human' ORDER BY l.id DESC LIMIT 1) AS label_class,
+                  (SELECT l.polygon FROM label l WHERE l.detection_id=d.id AND l.verified=1 AND COALESCE(l.source,'human')='human' ORDER BY l.id DESC LIMIT 1) AS label_polygon,
                   (SELECT k.kind FROM correction k WHERE k.detection_id=d.id AND k.undone=0 ORDER BY k.id DESC LIMIT 1) AS last_correction,
+                  (SELECT l.class_id FROM label l WHERE l.detection_id=d.id AND l.source='propagated' ORDER BY l.id DESC LIMIT 1) AS prop_class,
+                  (SELECT l.polygon FROM label l WHERE l.detection_id=d.id AND l.source='propagated' ORDER BY l.id DESC LIMIT 1) AS prop_polygon,
+                  EXISTS(SELECT 1 FROM propagated_background b WHERE b.detection_id=d.id) AS prop_background,
                   e.dimension, e.vector
            FROM detection d LEFT JOIN part_class c ON c.id=d.class_id
            LEFT JOIN detection_embedding e ON e.detection_id=d.id
@@ -72,7 +76,7 @@ def frame_objects(con: sqlite3.Connection, frame_id: int) -> list[sqlite3.Row]:
 def audit_frame(objects, *, names: list[str], base_names: list[str], new_classes: set[str], class_names: dict,
                 cluster_status: dict, suppression: np.ndarray, cluster_ids: dict | None = None,
                 background_ids: set | None = None, suppress_threshold: float, known_conf: float,
-                blur: float | None = None, blur_threshold: float = 1.0) -> dict:
+                blur: float | None = None, blur_threshold: float = 1.0, allow_propagated: bool = True) -> dict:
     """Clean-frame rule for one key frame -> {"reason": None | first reason, "blockers": [every unaccounted object],
     "labels": [(name, pts)], "hard_negatives": n, "new": Counter}.
 
@@ -80,12 +84,17 @@ def audit_frame(objects, *, names: list[str], base_names: list[str], new_classes
     a "Not a part" answer or a suppressed detection (hard negative, no label); a proposal that is background:
     member of an ignored cluster (cluster_status) or matching the ignore memory now (background_ids, i.e.
     "Not a part" answers applied retroactively to past frames; a model detection in background_ids becomes a
-    hard negative instead of a label). Anything else is a blocker."""
-    out = {"reason": None, "blockers": [], "labels": [], "hard_negatives": 0, "new": Counter(), "blocker": None}
+    hard negative instead of a label). With allow_propagated (train frames), a propagated label / propagated
+    "Not a part" (core/propagation.py) also accounts for an object; test frames need human answers only.
+    Anything else is a blocker."""
+    out = {"reason": None, "blockers": [], "labels": [], "hard_negatives": 0, "new": Counter(), "blocker": None,
+           "new_propagated": Counter()}
     if blur is not None and blur > blur_threshold:
         out["reason"] = "blurred"
         out["blockers"].append({"kind": "blur", "reason": "blurred"})
         return out
+
+    answered, auto = [], []          # (name, bbox) of human/propagated labels; AUTO labels to cross-check
 
     def block(row, kind, reason, **extra):
         out["blockers"].append({"kind": kind, "reason": reason, "detection_id": int(row["id"]),
@@ -101,8 +110,23 @@ def audit_frame(objects, *, names: list[str], base_names: list[str], new_classes
                 block(row, "label", f"verified label of a new class not exported ({name})")
                 continue
             out["labels"].append((name, _polygon(row)))
+            answered.append((name, row["bbox"]))
             if name in new_classes:
                 out["new"][name] += 1
+            continue
+        if allow_propagated and _get(row, "prop_background"):
+            out["hard_negatives"] += 1                     # "Not a part" carried along the track
+            continue
+        if allow_propagated and _get(row, "prop_class") is not None:
+            name = class_names.get(int(row["prop_class"]), str(row["prop_class"]))
+            if name not in names:
+                block(row, "label", f"propagated label of a new class not exported ({name})")
+                continue
+            out["labels"].append((name, _polygon(row, propagated=True)))
+            answered.append((name, row["bbox"]))
+            if name in new_classes:
+                out["new"][name] += 1
+                out["new_propagated"][name] += 1
             continue
         if row["source"] == "few-shot":
             block(row, "suggestion", "unconfirmed suggestion")
@@ -124,17 +148,36 @@ def audit_frame(objects, *, names: list[str], base_names: list[str], new_classes
                     if suppressed_mask(vector, suppression, suppress_threshold)[0]:
                         out["hard_negatives"] += 1          # looks like a "Not a part": no label
                         continue
+                auto.append((len(out["labels"]), row["name"], row["bbox"]))
                 out["labels"].append((row["name"], _polygon(row)))
                 continue
             block(row, "detection", "low-confidence detection" if float(row["confidence"]) < known_conf
                   else f"unverified detection of {row['status']} class")
+    # an AUTO detection on an object that has a human / propagated label of another class is the same object
+    # misclassified by the model (e.g. the red cylinder detected as friction_pin_2L): it gets no label
+    drop = set()
+    for idx, name, bbox in auto:
+        b = json.loads(bbox) if bbox else None
+        if b and any(n != name and a and box_iou(b, json.loads(a)) >= 0.5 for n, a in answered):
+            drop.add(idx)
+    if drop:
+        out["labels"] = [lab for i, lab in enumerate(out["labels"]) if i not in drop]
+        out["superseded"] = len(drop)
     if out["blockers"]:
         first = out["blockers"][0]
         out["reason"] = first["reason"]
         out["blocker"] = blocker_text(first)
         out["labels"] = []
         out["new"] = Counter()
+        out["new_propagated"] = Counter()
     return out
+
+
+def _get(row, key):
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return None
 
 
 def blocker_text(b: dict) -> str:
@@ -210,6 +253,7 @@ class LiveAuditor:
         # open proposals and unverified model detections (a known-class detection of something the user
         # called "Not a part", e.g. the rail bolt detected as a pin, must not become a training label)
         open_rows = [o for o in objects if o["label_class"] is None and o["last_correction"] is None
+                     and _get(o, "prop_class") is None and not _get(o, "prop_background")
                      and o["vector"] is not None and o["source"] != "few-shot"
                      and (o["class_id"] is not None or self.cluster_status.get(int(o["id"])) != "ignored")]
         if not open_rows or not len(self.memory.ignored):
@@ -230,7 +274,10 @@ class LiveAuditor:
 
     def audit(self, frame) -> tuple[list, dict]:
         objects = frame_objects(self.con, frame["id"])
-        audit = audit_frame(objects, blur=frame["blur_score"], background_ids=self.background_ids(frame, objects), **self.ctx)
+        audit = audit_frame(objects, blur=frame["blur_score"], background_ids=self.background_ids(frame, objects),
+                            allow_propagated=(frame["split"] or "train") == "train", **self.ctx)
+        if audit.get("superseded"):
+            self.retro["model detections superseded by a human/propagated label (no label)"] += audit["superseded"]
         if not objects and not audit["reason"]:
             audit["reason"] = "no objects"
         return objects, audit
@@ -258,6 +305,8 @@ def pending_frames(con: sqlite3.Connection, cfg: dict | None = None, base_weight
     Frames holding verified labels first (they are what the data rule counts), then newest first."""
     cfg = cfg or load_config()
     assign_splits(con)
+    from core.propagation import propagate
+    propagate(con, config=cfg)                     # answers carried along tracks, retroactively
     _, base_names, new_classes, names, class_names = live_names(con, cfg, None, base_weights)
     auditor = LiveAuditor(con, cfg, names, base_names, new_classes, class_names)
     out = []
@@ -302,13 +351,16 @@ def crop_lines(image: np.ndarray, roi, labels, names: list[str]) -> tuple[np.nda
 # ---------------------------------------------------------------- build
 def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, base_weights=None, replay_n: int = 250,
                val_frac: float = 0.15, oversample: int = 2, augment: bool = True, max_background: int = 30,
-               seed: int = 17, make_zip: bool = False, check_only: bool = False, live_dir: Path | None = None) -> dict:
+               seed: int = 17, make_zip: bool = False, check_only: bool = False, live_dir: Path | None = None,
+               overwrite: bool = False, min_test: int | None = None) -> dict:
     cfg = load_config()
     from core.db import init_db
 
     con = init_db(db_path)                                 # applies migrations (frame.roi, split_locked)
     con.row_factory = sqlite3.Row
     assign_splits(con)                                     # time-block split, locked frames unchanged
+    from core.propagation import propagate
+    propagation = propagate(con, config=cfg)               # human answers carried along tracks (retroactive)
     base, base_names, new_classes, names, class_names = live_names(con, cfg, classes, base_weights)
     if not new_classes:
         raise SystemExit("No LABELLED/LEARNING classes to export")
@@ -325,6 +377,13 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
                JOIN part_class c ON c.id=l.class_id JOIN detection d ON d.id=l.detection_id JOIN frame f ON f.id=d.frame_id
                WHERE l.verified=1 AND f.source='camera' GROUP BY c.name, f.session, split"""):
         verified[row["name"]][row["session"]][row["split"]] += int(row["n"])
+    propagated = defaultdict(lambda: defaultdict(Counter))   # class -> session -> split -> propagated labels
+    for row in con.execute(
+            """SELECT c.name, f.session, COALESCE(f.split,'train') AS split, COUNT(*) AS n FROM label l
+               JOIN part_class c ON c.id=l.class_id JOIN detection d ON d.id=l.detection_id JOIN frame f ON f.id=d.frame_id
+               WHERE l.source='propagated' AND f.source='camera' GROUP BY c.name, f.session, split"""):
+        propagated[row["name"]][row["session"]][row["split"]] += int(row["n"])
+    blocked_by_class = defaultdict(Counter)                  # class -> reason -> rejected frames showing it
 
     sessions = defaultdict(lambda: {"frames": Counter(), "kept": Counter(), "rejected": Counter()})
     kept = {"train": [], "test": []}
@@ -338,9 +397,15 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
         objects, audit = auditor.audit(frame)
         if audit["reason"]:
             s["rejected"][f"{split}: {audit['reason']}"] += 1
-            if audit["blockers"] and any(o["label_class"] is not None for o in objects):
+            if audit["blockers"] and any(o["label_class"] is not None or _get(o, "prop_class") is not None
+                                         for o in objects):
                 for what in {blocker_text(b) for b in audit["blockers"]}:
                     blockers[what] += 1                    # what keeps labelled frames out
+            shown = {class_names.get(int(c)) for o in objects
+                     for c in (o["label_class"], _get(o, "prop_class"), o["class_id"] if o["source"] == "few-shot" else None)
+                     if c is not None}
+            for c in shown & set(new_classes):
+                blocked_by_class[c][f"{split}: {audit['reason']}"] += 1
             continue
         s["kept"][split] += 1
         kept[split].append({"frame": dict(frame), **audit})
@@ -350,11 +415,22 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
     for k in new_train:
         for name, n in k["new"].items():
             per_class_train[name][k["frame"]["session"]] += n
+    prop_train = {c: Counter() for c in new_classes}
+    for k in new_train:
+        for name, n in k["new_propagated"].items():
+            prop_train[name][k["frame"]["session"]] += n
     rules = {c: check_live_data_rule(dict(per_class_train[c])) for c in new_classes}
     test_instances = {c: Counter() for c in new_classes}
     for k in kept["test"]:
         for name, n in k["new"].items():
             test_instances[name][k["frame"]["session"]] += n
+    min_test = int(cfg.get("live_test_target", 20) if min_test is None else min_test)
+    min_sessions = int(cfg.get("live_min_sessions", 2))
+    test_rule = {c: {"instances": sum(test_instances[c].values()),
+                     "sessions": sorted(s for s, n in test_instances[c].items() if n),
+                     "passed": sum(test_instances[c].values()) >= min_test
+                     and len([n for n in test_instances[c].values() if n]) >= (min_sessions if min_test > 0 else 0)}
+                 for c in new_classes}
     background = spread([k for k in kept["train"] if not k["new"] and k["hard_negatives"]], max_background)
     learned_bg = sorted((live_dir / "background").glob("*/frames/*.jpg"))
     learned_bg = spread(learned_bg, max(0, max_background - len(background)))
@@ -364,8 +440,14 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
         "names": names, "new_classes": new_classes, "base_names": base_names,
         "data_rule": {"passed": all(r["passed"] for r in rules.values()), "per_class": rules},
         "verified_before_clean": {c: {s: dict(v) for s, v in verified[c].items()} for c in new_classes},
+        "propagated_before_clean": {c: {s: dict(v) for s, v in propagated[c].items()} for c in new_classes},
         "train_instances_clean": {c: dict(per_class_train[c]) for c in new_classes},
+        "train_propagated_clean": {c: dict(prop_train[c]) for c in new_classes},
+        "blocked_frames_by_class": {c: dict(blocked_by_class[c].most_common()) for c in new_classes},
+        "propagation": propagation,
         "test_instances_clean": {c: dict(test_instances[c]) for c in new_classes},
+        "test_rule": {"min_instances": min_test, "min_sessions": min_sessions, "per_class": test_rule,
+                      "passed": all(r["passed"] for r in test_rule.values())},
         "blocking_labelled_frames": dict(blockers.most_common()),
         "retroactive_background": dict(auditor.retro),
         "sessions": {s: {k: dict(v) for k, v in d.items()} for s, d in sessions.items()},
@@ -373,16 +455,31 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
         "background_frames": {"hard_negative_frames": len(background), "learned_empty_frames": len(learned_bg)},
         "replay_n": replay_n, "val_frac": val_frac, "oversample": oversample, "augment": augment, "seed": seed,
     }
-    if check_only or not manifest["data_rule"]["passed"]:
+    if check_only or not manifest["data_rule"]["passed"] or not manifest["test_rule"]["passed"]:
         con.close()
         print_live_manifest(manifest, out)
         if not manifest["data_rule"]["passed"] and not check_only:
             missing = "; ".join(f"{c}: {', '.join(r['missing'])}" for c, r in rules.items() if not r["passed"])
             raise SystemExit(f"Data rule not met, dataset NOT built. Missing: {missing}")
+        if not manifest["test_rule"]["passed"] and not check_only:
+            short = "; ".join(f"{c}: {r['instances']}/{min_test} from {len(r['sessions'])} session(s)"
+                              for c, r in test_rule.items() if not r["passed"])
+            raise SystemExit(f"Live test split too small for the gate, dataset NOT built ({short}). "
+                             "Review test frames in the dashboard's Test review tab, or move a train block to test.")
         return manifest
 
     if out.exists():
-        raise SystemExit(f"{out} already exists; pick another --name or remove it")
+        if not overwrite:
+            raise SystemExit(f"{out} already exists; pick another --name or pass --overwrite")
+        import shutil
+
+        from core.test_split import release_dataset
+        try:
+            release_dataset(con, out)              # refuses if it was zipped or a model was registered on it
+        except ValueError as exc:
+            raise SystemExit(f"Cannot overwrite {out.name}: {exc}")
+        shutil.rmtree(out)
+        shutil.rmtree(out.parent / f"{out.name}_live_test", ignore_errors=True)
     test_dir = out.parent / f"{out.name}_live_test"
     for d in (out / "train", out / "val", test_dir):
         (d / "images").mkdir(parents=True, exist_ok=False)
@@ -496,14 +593,28 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
 def print_live_manifest(m: dict, out: Path) -> None:
     print(f"Live dataset: {out}  (base model {m['base_model']}; classes {len(m['names'])}: "
           f"old 0-{len(m['base_names']) - 1}, new {', '.join(f'{len(m['base_names']) + i}={c}' for i, c in enumerate(m['new_classes']))})")
-    print("\nVerified labels per session (before the clean-frame rule) / train instances in clean frames:")
-    print(f"{'class':16s} {'session':16s} {'verified':>8s} {'train':>6s} {'test':>5s} {'gap':>4s} {'clean train':>11s} {'clean test':>10s}")
+    print("\nLabels per session: human-verified (by split), propagated along tracks (train), and train/test "
+          "instances in clean frames (clean train = human + propagated; clean test = human only):")
+    print(f"{'class':16s} {'session':16s} {'human':>6s} {'train':>6s} {'test':>5s} {'gap':>4s} {'propag':>7s} "
+          f"{'clean train':>11s} {'(propag)':>9s} {'clean test':>10s}")
     for c in m["new_classes"]:
-        sessions = sorted(set(m["verified_before_clean"].get(c, {})) | set(m["train_instances_clean"].get(c, {})))
+        sessions = sorted(set(m["verified_before_clean"].get(c, {})) | set(m["train_instances_clean"].get(c, {}))
+                          | set(m.get("propagated_before_clean", {}).get(c, {})))
         for s in sessions:
             v = m["verified_before_clean"].get(c, {}).get(s, {})
-            print(f"{c:16s} {s:16s} {sum(v.values()):8d} {v.get('train', 0):6d} {v.get('test', 0):5d} {v.get('gap', 0):4d} "
-                  f"{m['train_instances_clean'].get(c, {}).get(s, 0):11d} {m['test_instances_clean'].get(c, {}).get(s, 0):10d}")
+            pr = sum(m.get("propagated_before_clean", {}).get(c, {}).get(s, {}).values())
+            print(f"{c:16s} {s:16s} {sum(v.values()):6d} {v.get('train', 0):6d} {v.get('test', 0):5d} {v.get('gap', 0):4d} "
+                  f"{pr:7d} {m['train_instances_clean'].get(c, {}).get(s, 0):11d} "
+                  f"{m.get('train_propagated_clean', {}).get(c, {}).get(s, 0):9d} {m['test_instances_clean'].get(c, {}).get(s, 0):10d}")
+    if m.get("propagation"):
+        p = m["propagation"]
+        print(f"\nPropagation: {p['sources']} human answers -> {p['labels']} propagated labels, "
+              f"{p['background']} propagated background ({p['conflicts']} conflicts left unlabelled)")
+    if any(m.get("blocked_frames_by_class", {}).values()):
+        print("\nBlocked frames per class (rejected key frames that show the class) and why:")
+        for c, reasons in m["blocked_frames_by_class"].items():
+            if reasons:
+                print(f"  {c:16s} " + "; ".join(f"{n} {r}" for r, n in reasons.items()))
     print("\nClean-frame rule per session (kept / rejected and why):")
     for s, d in sorted(m["sessions"].items()):
         print(f"  {s}: frames {d['frames']}  kept {d['kept']}")
@@ -515,10 +626,16 @@ def print_live_manifest(m: dict, out: Path) -> None:
             print(f"  {n:4d} labelled frames blocked by {what}")
     if m.get("retroactive_background"):
         print("\nAnswers applied to past frames: " + ", ".join(f"{n} {k}" for k, n in m["retroactive_background"].items()))
-    print("\nData rule (>= 30 verified train instances in clean frames, >= 2 sessions):")
+    print("\nData rule (>= 30 train instances in clean frames, human + propagated, >= 2 sessions):")
     for c, r in m["data_rule"]["per_class"].items():
         print(f"  {c:16s} {'PASS' if r['passed'] else 'FAIL'}  {r['instances']} instances from {len(r['sessions'])} session(s)"
               + (f"  -> missing: {'; '.join(r['missing'])}" if r["missing"] else ""))
+    if m.get("test_rule"):
+        t = m["test_rule"]
+        print(f"\nLive test split (human-answered clean test frames, >= {t['min_instances']} per class from >= {t['min_sessions']} sessions):")
+        for c, r in t["per_class"].items():
+            per = m["test_instances_clean"].get(c, {})
+            print(f"  {c:16s} {'OK  ' if r['passed'] else 'LOW '} {r['instances']:3d}  " + ", ".join(f"{s}: {n}" for s, n in per.items()))
     if "images" in m:
         print(f"\nimages {m['images']}; new-class train frames {m['new_class_train_frames']}, test frames {m['test_frames']}, "
               f"background {m['background_frames']}, replay {m['replay_per_video']}")

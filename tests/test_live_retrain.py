@@ -50,7 +50,7 @@ CTX = dict(names=["beam_1x5_yellow", "gear_16t"], base_names=["beam_1x5_yellow"]
 
 def test_clean_frame_rule():
     verified = _obj(1, class_id=9, source="few-shot", name="gear_16t", status="LEARNING", label_class=9)
-    known = _obj(2)
+    known = _obj(2, bbox="[100, 100, 140, 120]")
     ok = audit_frame([verified, known], **CTX)
     assert ok["reason"] is None and ok["new"] == {"gear_16t": 1}
     assert sorted(n for n, _ in ok["labels"]) == ["beam_1x5_yellow", "gear_16t"]
@@ -120,7 +120,7 @@ def test_data_rule_refuses_and_says_what_is_missing(tmp_path, capsys):
     with pytest.raises(SystemExit) as err:
         build_live(db, out, ["gear_16t"], base_weights=M0, replay_n=0, live_dir=tmp_path / "live")
     message = str(err.value)
-    assert "Data rule not met" in message and "more verified train instances" in message and "1 more session" in message
+    assert "Data rule not met" in message and "more train instances" in message and "1 more session" in message
     assert not out.exists()
     assert "FAIL" in capsys.readouterr().out
 

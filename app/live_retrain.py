@@ -69,24 +69,37 @@ def render_classes_live(connection, config: dict) -> None:
     with st.spinner("Checking clean frames and the data rule…"):
         manifest, report = _check(db, n_labels, n_frames)
     need_n, need_s = int(config.get("live_min_instances", 30)), int(config.get("live_min_sessions", 2))
-    rules = (manifest or {}).get("data_rule", {}).get("per_class", {})
-    clean = (manifest or {}).get("train_instances_clean", {})
-    html = ["<table style='width:100%;border-collapse:collapse'><tr><th>Class</th><th>Session</th><th>Verified</th>"
-            "<th>Train</th><th>Test</th><th>Gap</th><th>Clean train</th><th>Retrain</th></tr>"]
+    m = manifest or {}
+    rules = m.get("data_rule", {}).get("per_class", {})
+    clean, clean_prop = m.get("train_instances_clean", {}), m.get("train_propagated_clean", {})
+    prop_all, blocked = m.get("propagated_before_clean", {}), m.get("blocked_frames_by_class", {})
+    html = ["<table style='width:100%;border-collapse:collapse'><tr><th>Class</th><th>Session</th>"
+            "<th>Human-verified<br><small>train / test / gap</small></th><th>Propagated</th>"
+            "<th>Clean train<br><small>(of which propagated)</small></th><th>Clean test<br><small>human only</small></th>"
+            "<th>Retrain</th></tr>"]
     for name, sessions in counts.items():
         rule = rules.get(name, {})
         ready = bool(rule.get("passed"))
         badge = (f"<span style='background:{'#16a34a' if ready else '#64748b'};color:white;padding:3px 9px;"
                  f"border-radius:10px'>{'Retrain ready' if ready else 'Not ready'}</span>")
         missing = "<br><small>" + "; ".join(rule.get("missing", [])) + "</small>" if rule.get("missing") else ""
+        reasons = blocked.get(name) or {}
+        block_txt = ("<br><small><b>blocked frames:</b> " + "; ".join(f"{n} {r}" for r, n in list(reasons.items())[:4])
+                     + "</small>") if reasons else ""
         for i, (session, c) in enumerate(sorted(sessions.items())):
-            html.append(f"<tr><td>{name if i == 0 else ''}</td><td>{session}</td><td>{c['verified']}</td><td>{c['train']}</td>"
-                        f"<td>{c['test']}</td><td>{c['gap']}</td><td>{clean.get(name, {}).get(session, 0)}</td>"
-                        f"<td>{badge + missing if i == 0 else ''}</td></tr>")
+            prop = sum(prop_all.get(name, {}).get(session, {}).values())
+            html.append(f"<tr><td>{name if i == 0 else ''}</td><td>{session}</td>"
+                        f"<td>{c['verified']} <small>({c['train']} / {c['test']} / {c['gap']})</small></td><td>{prop}</td>"
+                        f"<td>{clean.get(name, {}).get(session, 0)} <small>({clean_prop.get(name, {}).get(session, 0)})</small></td>"
+                        f"<td>{m.get('test_instances_clean', {}).get(name, {}).get(session, 0)}</td>"
+                        f"<td>{badge + missing + block_txt if i == 0 else ''}</td></tr>")
     html.append("</table>")
     st.markdown("".join(html), unsafe_allow_html=True)
-    st.caption(f"Data rule per new class: ≥ {need_n} verified train instances in clean frames from ≥ {need_s} sessions. "
-               "Test-split frames are kept for the gate and never trained on.")
+    p = m.get("propagation") or {}
+    st.caption(f"Data rule per new class: ≥ {need_n} train instances in clean frames (human-verified + propagated "
+               f"along the track) from ≥ {need_s} sessions. The gate's test split uses human-verified frames only. "
+               + (f"Propagation: {p.get('sources', 0)} human answers → {p.get('labels', 0)} labels, "
+                  f"{p.get('background', 0)} background." if p else ""))
     blockers = (manifest or {}).get("blocking_labelled_frames") or {}
     if blockers:
         st.warning("Frames with your labels are left out until these are answered: " +
