@@ -209,6 +209,22 @@ def _render_view(pid: int | None):
                            f"blur {blur if blur is not None else '—'} {'(sharp)' if sharp else '(blurred: skipped)'}")
                 st.caption(f"new-part clusters: {len(analysis.get('surfaced_clusters') or [])} surfaced, "
                            f"{analysis.get('pending_clusters', 0)} pending · hidden {status.get('hidden', 0)}")
+                background = analysis.get("background") or {}
+                if background.get("learning_remaining"):
+                    st.info(f"Learning background… {background['learning_remaining']} key frames left")
+                else:
+                    st.caption(f"background: {background.get('features', 0)} objects learned, "
+                               f"{background.get('suppressed_detections', 0)} model detections suppressed")
+                last = analysis.get("dropped_last") or {}
+                total = analysis.get("dropped_total") or {}
+                if last or total:
+                    labels = [("roi", "work area"), ("background", "background"), ("shape", "shape"),
+                              ("known part", "known part"), ("ignored", "answered not a part")]
+                    fmt = lambda d: " · ".join(f"{label} {d.get(k, 0)}" for k, label in labels)
+                    st.caption(f"proposals dropped, last key frame: {fmt(last)}")
+                    st.caption(f"total: {fmt(total)}")
+                if status.get("work_area"):
+                    st.caption(f"work area {status['work_area']} · {status.get('outside_roi', 0)} detections outside (grey)")
                 if analysis.get("last_error"):
                     st.error(analysis["last_error"])
         else:
@@ -422,6 +438,68 @@ def _render_frozen(connection, config, frozen: dict, debug: bool):
 
 
 # ---------------------------------------------------------------- tab
+def _render_work_area(connection, config, source: str, pid: int | None, status: dict):
+    """Work area (ROI) per source in config live_roi, and the learned background of the source."""
+    key = live.source_key(source)
+    roi = live.get_roi(key)
+    with st.expander(f"Work area & background · source `{key}`", expanded=False):
+        st.caption("Novelty only looks inside the work area; model detections outside it are drawn grey and never "
+                   "asked about. Draw it on a frozen frame, then Learn background with the work area empty.")
+        frozen = st.session_state.get("camera_frozen") or live.read_json(LIVE_DIR / "latest" / "keyframe.json")
+        image_path = frozen.get("image_path") if frozen else None
+        image = cv2.imread(image_path) if image_path else None
+        if image is None and (LIVE_DIR / "latest" / "frame.jpg").exists():
+            image = cv2.imread(str(LIVE_DIR / "latest" / "frame.jpg"))
+        if image is None:
+            st.info("Start the camera (with “Find new parts”) to get a frame to draw on.")
+        else:
+            height, width = image.shape[:2]
+            start = roi or [0.1, 0.1, 0.9, 0.9]
+            a, b = st.columns(2)
+            x1, x2 = a.slider("work area x", 0, width, (int(start[0] * width), int(start[2] * width)), key=f"roi_x_{key}")
+            y1, y2 = b.slider("work area y", 0, height, (int(start[1] * height), int(start[3] * height)), key=f"roi_y_{key}")
+            preview = image.copy()
+            if roi:
+                px = [int(v) for v in live.roi_pixels(roi, width, height)]
+                cv2.rectangle(preview, (px[0], px[1]), (px[2], px[3]), (0, 255, 255), 2)
+            cv2.rectangle(preview, (x1, y1), (x2, y2), (0, 0, 255), 3)
+            st.image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB), width="stretch",
+                     caption="red = new work area" + (", yellow = saved" if roi else ""))
+            c1, c2, c3 = st.columns(3)
+            if c1.button("Save work area", key="roi_save", type="primary"):
+                try:
+                    live.set_roi(key, [x1 / width, y1 / height, x2 / width, y2 / height])
+                    _after_action(connection, f"Work area saved for `{key}` (the worker applies it within a second)")
+                except ValueError as error:
+                    st.error(str(error))
+            if c2.button("Clear work area", key="roi_clear", disabled=roi is None):
+                live.set_roi(key, None)
+                _after_action(connection, f"Work area cleared for `{key}`")
+            c3.caption(f"saved: {roi}" if roi else "saved: whole frame")
+        st.divider()
+        analysis = (status.get("analysis") or {}) if status.get("source_key") == key else {}
+        running = pid is not None and bool(analysis)
+        d1, d2, d3 = st.columns([2, 1, 2])
+        if d1.button("Learn background (remove all parts first)", key="bg_learn", disabled=not running,
+                     help="~3 s (8 key frames): every object proposed on the empty scene is ignored from now on, "
+                          "and model detections on it are suppressed"):
+            live.request_learn_background(LIVE_DIR, key, 8)
+            _after_action(connection, "Learning background: keep the work area empty for ~3 s")
+        if d2.button("Reset background", key="bg_reset"):
+            result = live.reset_background(connection, LIVE_DIR, key)
+            _after_action(connection, f"Background reset: {result['features']} objects and "
+                                      f"{result['detections']} suppressed detections forgotten")
+        store = live.background_dir(LIVE_DIR, key) / "background.npz"
+        n_bg = 0
+        if store.exists():
+            with np.load(store, allow_pickle=False) as data:
+                n_bg = len(data["features"])
+        n_det = connection.execute("SELECT COUNT(*) FROM suppression WHERE active=1 AND reason='background' "
+                                   "AND source_key=?", (key,)).fetchone()[0]
+        d3.caption(f"learned background: {n_bg} objects, {n_det} model detections suppressed"
+                   + ("" if running else " · start the camera with “Find new parts” to learn"))
+
+
 def render(connection, config):
     st.caption("The deployed model (config current_model) on a live camera, a video file, an image folder or a phone "
                "stream URL, in a separate worker process. Every ~1 s a sharp key frame is analysed for unknown "
@@ -444,6 +522,8 @@ def render(connection, config):
     if cols[6].button("Stop", disabled=pid is None, width="stretch"):
         _stop_worker(pid)
         st.rerun()
+
+    _render_work_area(connection, config, source.strip(), pid, live.read_json(LIVE_DIR / "latest" / "status.json"))
 
     message = st.session_state.pop("camera_message", None)
     if message:

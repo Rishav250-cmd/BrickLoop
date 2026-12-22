@@ -51,3 +51,12 @@ live_suppress_similarity: 0.85
 live_test_fraction: 0.2   # share of verified camera frames per class marked split='test'
 live_track_embed_ttl: 5.0 # re-embed a tracked model detection after this many seconds
 live_proposal_min_aspect: 1.0  # replay uses 1.1 (elongated parts); 1.0 lets round parts (gears) through
+# Live work area / background / shape filter (step L3)
+live_roi_min_inside: 0.7          # proposal centre inside the work area and >= 70% of its box inside
+live_min_side: 12                 # px, rotated min side of a proposal mask
+live_max_aspect: 8                # longer proposals only if they match a known class prototype
+live_min_solidity: 0.5            # mask area / convex hull
+live_background_similarity: 0.65  # novelty feature similarity to the learned empty scene (measured: background 0.64-0.80, new part <= 0.48)
+live_learn_interval: 0.4          # s between key frames while learning the background (8 key frames ~ 3 s)
+# Live camera work area per source, normalised [x1, y1, x2, y2] (set in the dashboard)
+live_roi: {}

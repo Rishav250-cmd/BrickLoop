@@ -15,13 +15,14 @@ this module adds what is specific to the live camera:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from core.config import PROJECT_ROOT, load_config
+from core.config import CONFIG_PATH, PROJECT_ROOT, load_config
 from core.corrections import (_embedding, _recount, confirm_detection, correct_detection, mark_missed,
                               undo_last_correction)
 from core.events import log_event
@@ -62,8 +63,11 @@ def ensure_model_classes(connection: sqlite3.Connection, names) -> dict[str, int
 
 
 # ---------------------------------------------------------------- suppression
-def load_suppression(connection: sqlite3.Connection) -> np.ndarray:
-    rows = connection.execute("SELECT dimension, vector FROM suppression WHERE active=1 ORDER BY id").fetchall()
+def load_suppression(connection: sqlite3.Connection, source_key: str | None = None) -> np.ndarray:
+    """Active suppression vectors: every user "Not a part", plus the learned background of this source."""
+    rows = connection.execute(
+        """SELECT dimension, vector FROM suppression
+           WHERE active=1 AND (reason='user' OR source_key IS ?) ORDER BY id""", (source_key,)).fetchall()
     vectors = [np.frombuffer(r["vector"], dtype=np.float32, count=r["dimension"]) for r in rows]
     if not vectors:
         return np.empty((0, 384), dtype=np.float32)
@@ -74,6 +78,21 @@ def load_suppression(connection: sqlite3.Connection) -> np.ndarray:
 def suppression_version(connection: sqlite3.Connection) -> tuple[int, int]:
     row = connection.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM suppression WHERE active=1").fetchone()
     return int(row[0]), int(row[1])
+
+
+def add_background_suppression(connection: sqlite3.Connection, source_key: str, vectors, class_ids, bboxes) -> int:
+    """Model detections seen on the empty scene (Learn background) join the suppression list for this source."""
+    n = 0
+    for vector, class_id, bbox in zip(vectors, class_ids, bboxes):
+        vec = np.asarray(vector, dtype=np.float32).reshape(-1)
+        connection.execute(
+            """INSERT INTO suppression(class_id, bbox, dimension, vector, reason, source_key)
+               VALUES (?, ?, ?, ?, 'background', ?)""", (class_id, json.dumps(list(map(float, bbox))), vec.size,
+                                                          vec.tobytes(), source_key))
+        n += 1
+    connection.commit()
+    return n
+
 
 
 def suppressed_mask(vectors: np.ndarray, suppression: np.ndarray, threshold: float) -> np.ndarray:
@@ -273,3 +292,227 @@ def read_json(path: str | Path) -> dict:
         return json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return {}
+
+
+# ---------------------------------------------------------------- work area (ROI) per camera source
+def source_key(source: str) -> str:
+    """Stable key for a camera source: webcam index / URL as typed, files relative to the project."""
+    text = str(source).strip()
+    if text.isdigit() or "://" in text:
+        return text
+    path = Path(text).expanduser()
+    path = (path if path.is_absolute() else PROJECT_ROOT / path).resolve()
+    return str(path.relative_to(PROJECT_ROOT)) if path.is_relative_to(PROJECT_ROOT) else str(path)
+
+
+def source_slug(key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", key).strip("_")[-80:] or "source"
+
+
+def get_roi(key: str, config: dict | None = None) -> list[float] | None:
+    """Normalised [x1, y1, x2, y2] (0..1) work area of a source from config live_roi, or None."""
+    config = config if config is not None else load_config()
+    roi = (config.get("live_roi") or {}).get(key)
+    return [float(v) for v in roi] if roi else None
+
+
+def set_roi(key: str, roi: list[float] | None, config_path: str | Path = CONFIG_PATH) -> dict:
+    """Save (or with None clear) a source's work area in the single-line `live_roi:` entry of config.yaml."""
+    import yaml
+
+    path = Path(config_path)
+    text = path.read_text(encoding="utf-8")
+    current = (yaml.safe_load(text) or {}).get("live_roi") or {}
+    if roi is None:
+        current.pop(key, None)
+    else:
+        x1, y1, x2, y2 = (min(1.0, max(0.0, float(v))) for v in roi)
+        if x2 - x1 < 0.02 or y2 - y1 < 0.02:
+            raise ValueError("Work area is too small")
+        current[key] = [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+    line = "live_roi: " + json.dumps(current)
+    if re.search(r"^live_roi:.*$", text, flags=re.M):
+        text = re.sub(r"^live_roi:.*$", line, text, count=1, flags=re.M)
+    else:
+        text = text.rstrip("\n") + "\n# Live camera work area per source, normalised [x1, y1, x2, y2] (set in the dashboard)\n" + line + "\n"
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    import os
+    os.replace(tmp, path)
+    return current
+
+
+def roi_pixels(roi: list[float] | None, width: int, height: int) -> list[float] | None:
+    if not roi:
+        return None
+    return [roi[0] * width, roi[1] * height, roi[2] * width, roi[3] * height]
+
+
+def inside_fraction(bbox, roi_px) -> float:
+    x1, y1, x2, y2 = map(float, bbox)
+    area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if area <= 0:
+        return 0.0
+    iw = max(0.0, min(x2, roi_px[2]) - max(x1, roi_px[0]))
+    ih = max(0.0, min(y2, roi_px[3]) - max(y1, roi_px[1]))
+    return iw * ih / area
+
+
+def centre_inside(bbox, roi_px) -> bool:
+    cx, cy = (float(bbox[0]) + float(bbox[2])) / 2, (float(bbox[1]) + float(bbox[3])) / 2
+    return roi_px[0] <= cx <= roi_px[2] and roi_px[1] <= cy <= roi_px[3]
+
+
+def in_roi(bbox, roi_px, min_fraction: float = 0.7) -> bool:
+    """Work-area rule for proposals: centre inside and >= min_fraction of the box inside."""
+    return roi_px is None or (centre_inside(bbox, roi_px) and inside_fraction(bbox, roi_px) >= min_fraction)
+
+
+# ---------------------------------------------------------------- learned background per source
+class BackgroundStore:
+    """Novelty features (512-d, as compared by the novelty filter) of objects on the empty scene.
+
+    Separate from the user's "Not a part" answers (prototype ignore memory); one file per source."""
+
+    def __init__(self, directory: str | Path):
+        self.directory = Path(directory)
+        self.path = self.directory / "background.npz"
+        self.features = np.empty((0, 512), dtype=np.float32)
+        self.mtime = None
+        self.reload()
+
+    def reload(self) -> bool:
+        mtime = self.path.stat().st_mtime if self.path.exists() else None
+        if mtime == self.mtime:
+            return False
+        self.mtime = mtime
+        if mtime is None:
+            self.features = np.empty((0, 512), dtype=np.float32)
+            return True
+        try:
+            with np.load(self.path, allow_pickle=False) as data:
+                self.features = np.asarray(data["features"], dtype=np.float32)
+        except (OSError, ValueError, KeyError):
+            self.mtime = None  # half-written; retry next time
+        return True
+
+    def __len__(self) -> int:
+        return len(self.features)
+
+    def add(self, features) -> None:
+        features = np.asarray(features, dtype=np.float32).reshape(-1, 512)
+        features = features / np.maximum(np.linalg.norm(features, axis=1, keepdims=True), 1e-12)
+        self.features = np.concatenate((self.features, features), axis=0)
+
+    def save(self) -> None:
+        import os
+
+        self.directory.mkdir(parents=True, exist_ok=True)
+        tmp = self.directory / f".background.{os.getpid()}.tmp.npz"
+        np.savez_compressed(tmp, features=self.features)
+        os.replace(tmp, self.path)
+        self.mtime = self.path.stat().st_mtime
+
+    def max_similarity(self, feature) -> float:
+        if not len(self.features):
+            return 0.0
+        vector = np.asarray(feature, dtype=np.float32).reshape(-1)
+        vector = vector / max(float(np.linalg.norm(vector)), 1e-12)
+        return float(np.max(self.features @ vector))
+
+
+def background_dir(out_dir: str | Path, key: str) -> Path:
+    return Path(out_dir) / "background" / source_slug(key)
+
+
+def request_learn_background(out_dir: str | Path, key: str, keyframes: int = 8) -> None:
+    import time as _time
+
+    requests = Path(out_dir) / "requests"
+    requests.mkdir(parents=True, exist_ok=True)
+    (requests / "learn_background.json").write_text(json.dumps({"source_key": key, "keyframes": int(keyframes),
+                                                                "time": _time.time()}))
+
+
+def reset_background(connection: sqlite3.Connection, out_dir: str | Path, key: str) -> dict:
+    """Forget the learned background of a source (store file + its background suppression rows)."""
+    store = background_dir(out_dir, key) / "background.npz"
+    n_features = 0
+    if store.exists():
+        with np.load(store, allow_pickle=False) as data:
+            n_features = len(data["features"])
+        store.unlink()
+    cursor = connection.execute(
+        "UPDATE suppression SET active=0 WHERE reason='background' AND source_key=? AND active=1", (key,))
+    connection.commit()
+    return {"features": n_features, "detections": cursor.rowcount}
+
+
+# ---------------------------------------------------------------- live proposal gate (work area, background, shape)
+class ProposalGate:
+    """Extra live-camera filter plugged into NoveltyDetector.proposal_gate.
+
+    geometry (before DINOv2, no embedding cost):
+      roi    centre outside the work area or < roi_fraction of the box inside
+      shape  touching the work-area (or frame) border, thin (rotated min side < min_side px),
+             low solidity (mask area / convex hull < min_solidity)
+    feature (after DINOv2):
+      background  >= background_similarity to the learned empty scene of this source
+      shape       very long (rotated aspect > max_aspect) unless it matches a known class prototype
+    """
+
+    def __init__(self, *, roi=None, background: BackgroundStore | None = None, prototypes_fn=None,
+                 min_side: float = 12, max_aspect: float = 8, min_solidity: float = 0.5, border_px: float = 3,
+                 roi_fraction: float = 0.7, background_similarity: float = 0.65, long_match: float = 0.65):
+        self.roi = roi
+        self.background = background
+        self.prototypes_fn = prototypes_fn
+        self.min_side, self.max_aspect, self.min_solidity = min_side, max_aspect, min_solidity
+        self.border_px, self.roi_fraction = border_px, roi_fraction
+        self.background_similarity, self.long_match = background_similarity, long_match
+
+    @staticmethod
+    def shape_metrics(proposal: dict) -> tuple[float, float, float]:
+        """(rotated min side px, rotated aspect, solidity) of a proposal mask (box if no polygon)."""
+        polygon = proposal.get("polygon")
+        if polygon is not None and len(polygon) >= 3:
+            pts = np.asarray(polygon, dtype=np.float32).reshape(-1, 2)
+            (_, _), (w, h), _ = cv2.minAreaRect(pts)
+            hull = float(cv2.contourArea(cv2.convexHull(pts)))
+            solidity = abs(float(cv2.contourArea(pts))) / hull if hull > 0 else 0.0
+        else:
+            x1, y1, x2, y2 = map(float, proposal["bbox"])
+            w, h, solidity = x2 - x1, y2 - y1, 1.0
+        short, long_ = min(w, h), max(w, h)
+        return short, long_ / max(short, 1e-6), solidity
+
+    def geometry(self, proposals: list[dict], image_shape) -> tuple[list[dict], dict[str, int]]:
+        height, width = image_shape[:2]
+        roi_px = roi_pixels(self.roi, width, height)
+        area = roi_px or [0, 0, width, height]
+        kept, dropped = [], {"roi": 0, "shape": 0}
+        for proposal in proposals:
+            x1, y1, x2, y2 = map(float, proposal["bbox"])
+            if roi_px is not None and not in_roi(proposal["bbox"], roi_px, self.roi_fraction):
+                dropped["roi"] += 1
+                continue
+            touches = (x1 <= area[0] + self.border_px or y1 <= area[1] + self.border_px
+                       or x2 >= area[2] - self.border_px or y2 >= area[3] - self.border_px)
+            short, aspect, solidity = self.shape_metrics(proposal)
+            if touches or short < self.min_side or solidity < self.min_solidity:
+                dropped["shape"] += 1
+                continue
+            proposal["long"] = aspect > self.max_aspect
+            kept.append(proposal)
+        return kept, {k: v for k, v in dropped.items() if v}
+
+    def feature(self, proposal: dict) -> str | None:
+        if self.background is not None and len(self.background) and \
+                self.background.max_similarity(proposal["cluster_embedding"]) >= self.background_similarity:
+            return "background"
+        if proposal.get("long"):
+            prototypes = self.prototypes_fn() if self.prototypes_fn else None
+            similarity = prototypes.query(proposal["embedding"], k=5)[1] if prototypes is not None else 0.0
+            if similarity < self.long_match:
+                return "shape"
+        return None

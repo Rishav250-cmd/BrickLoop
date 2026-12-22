@@ -223,7 +223,7 @@ def _outline(item: dict) -> np.ndarray:
 
 def draw(frame: np.ndarray, detections: list[dict], counts: dict[str, int], fps: float,
          model_name: str, stale: bool, overlays: list[dict] | None = None,
-         info: str | None = None) -> np.ndarray:
+         info: str | None = None, roi_px: list[float] | None = None) -> np.ndarray:
     """Model detections (filled masks + "name 0.93"), plus analysis overlays:
     suggestion = dashed class colour "? name 0.81"; novel = thin white "?"; suppressed = grey (debug only)."""
     out = frame.copy()
@@ -259,9 +259,17 @@ def draw(frame: np.ndarray, detections: list[dict], counts: dict[str, int], fps:
         elif item["kind"] == "novel":
             cv2.polylines(out, [_outline(item).reshape(-1, 1, 2)], True, (255, 255, 255), max(1, thick - 1) + (1 if item.get("surfaced") else 0))
             put_label(x1, y1, "? new part" if item.get("surfaced") else "?", (255, 255, 255))
+        elif item["kind"] == "outside":   # model detection outside the work area: greyed, never asked about
+            cv2.polylines(out, [_outline(item).reshape(-1, 1, 2)], True, (130, 130, 130), 1, cv2.LINE_AA)
+            put_label(x1, y1, f"{item['class_name']} {item['confidence']:.2f}", (130, 130, 130))
         elif item["kind"] == "suppressed":
             _dashed(out, _outline(item), (150, 150, 150), 1, dash=6)
             put_label(x1, y1, f"hidden {item['class_name']} {item['confidence']:.2f}", (150, 150, 150))
+
+    if roi_px is not None:
+        x1, y1, x2, y2 = (int(v) for v in roi_px)
+        cv2.rectangle(out, (x1, y1), (x2, y2), (255, 255, 0), max(1, thick - 1), cv2.LINE_AA)
+        cv2.putText(out, "work area", (x1 + 4, y2 - 6), cv2.FONT_HERSHEY_SIMPLEX, scale * 0.5, (255, 255, 0), 1, cv2.LINE_AA)
 
     # legend: counts per class
     header = f"{model_name}  {fps:4.1f} fps" + ("  (tracking)" if stale else "")
@@ -309,8 +317,10 @@ class Analyzer:
     model detections, run the replay novelty pipeline (FastSAM + blobs -> filters -> suggestions -> novelty
     -> clusters) and publish the result for drawing and for the dashboard's "Freeze frame"."""
 
-    def __init__(self, inference, config: dict, session: str, out: Path, display_conf: float):
-        from core.live import camera_video, load_suppression, suppression_version
+    def __init__(self, inference, config: dict, session: str, out: Path, display_conf: float,
+                 source_key: str = "0", roi: list[float] | None = None):
+        from core.live import (BackgroundStore, ProposalGate, background_dir, camera_video, load_suppression,
+                               suppression_version)
         from core.novelty import NoveltyDetector
         from core.prototypes import PrototypeMemory
 
@@ -318,6 +328,7 @@ class Analyzer:
         self.config["proposal_sources"] = list(config.get("live_proposal_sources", ["fastsam", "blobs"]))
         # replay's shape gate (aspect >= 1.1) was tuned for elongated pins/beams; round parts (gears) are ~1.0
         self.config["proposal_min_aspect"] = float(config.get("live_proposal_min_aspect", 1.0))
+        self.config["proposal_max_aspect"] = 1e9   # long proposals are judged by the live shape filter instead
         inference.config = self.config            # NoveltyDetector reads its config from the inference object
         self.inference = inference
         self.connection = inference.connection
@@ -332,16 +343,33 @@ class Analyzer:
         prototypes = PrototypeMemory.load(config["prototypes_dir"]) if self.proto_path.exists() else PrototypeMemory()
         self.detector = NoveltyDetector(inference, prototypes=prototypes, video=self.video,
                                         state_dir=config["cache_dir"], persist=True)
+        self.source_key = source_key
+        self.background = BackgroundStore(background_dir(out, source_key))
+        self.background_frames = background_dir(out, source_key) / "frames"
+        self.gate = ProposalGate(
+            roi=roi, background=self.background, prototypes_fn=lambda: self.detector.prototypes,
+            min_side=float(config.get("live_min_side", 12)), max_aspect=float(config.get("live_max_aspect", 8)),
+            min_solidity=float(config.get("live_min_solidity", 0.5)),
+            roi_fraction=float(config.get("live_roi_min_inside", 0.7)),
+            background_similarity=float(config.get("live_background_similarity", 0.65)),
+            long_match=float(config["suggest_threshold"]))
+        self.detector.proposal_gate = self.gate
+        self.learning_remaining = 0
+        self.learned = {"features": 0, "detections": 0}
+        self.bg_suppressed = self.connection.execute(
+            "SELECT COUNT(*) FROM suppression WHERE active=1 AND reason='background' AND source_key=?",
+            (source_key,)).fetchone()[0]
         self._load_suppression, self._suppression_version = load_suppression, suppression_version
         self._supp_version = suppression_version(self.connection)
-        self.suppression = load_suppression(self.connection)
+        self.suppression = load_suppression(self.connection, source_key)
         self.suppressed_tracks: set = set()
         self._track_vectors: dict = {}
         self.track_ttl = float(config.get("live_track_embed_ttl", 5.0))
         self.class_ids = {row["name"]: int(row["id"]) for row in self.connection.execute("SELECT id, name FROM part_class")}
         self.result: dict | None = None
         self.stats = {"analyses": 0, "skipped_blur": 0, "skipped_known_drop": 0, "errors": 0,
-                      "last_ms": 0.0, "avg_ms": 0.0, "last_error": None}
+                      "last_ms": 0.0, "avg_ms": 0.0, "last_error": None,
+                      "dropped_last": {}, "dropped_total": {}}
         self._job = None
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -399,9 +427,13 @@ class Analyzer:
                 self._proto_mtime = mtime
             except (OSError, ValueError, KeyError):
                 pass  # half-written by another process; next key frame retries
+        self.background.reload()
         version = self._suppression_version(self.connection)
         if version != self._supp_version:
-            self.suppression = self._load_suppression(self.connection)
+            self.suppression = self._load_suppression(self.connection, self.source_key)
+            self.bg_suppressed = self.connection.execute(
+                "SELECT COUNT(*) FROM suppression WHERE active=1 AND reason='background' AND source_key=?",
+                (self.source_key,)).fetchone()[0]
             self._supp_version = version
         clusters = [c for c in self.detector.state.get("clusters", []) if isinstance(c.get("id"), int) and c["id"] > 0]
         if clusters:
@@ -435,10 +467,70 @@ class Analyzer:
             self._track_vectors = {k: v for k, v in self._track_vectors.items() if now - v[1] < 30}
         return vectors
 
+    def start_learning(self, keyframes: int) -> None:
+        self.learned = {"features": 0, "detections": 0}
+        self._learned_vectors: list[np.ndarray] = []
+        self.learning_remaining = int(keyframes)
+
+    def _learn(self, job: dict) -> dict:
+        """Learn background: every proposal on the (empty) scene inside the work area -> background store,
+        every model detection -> background suppression list of this source."""
+        from core.live import add_background_suppression, in_roi, roi_pixels
+        from core.novelty import NoveltyDetector
+
+        t0 = time.perf_counter()
+        self.refresh()
+        image = job["image"]
+        height, width = image.shape[:2]
+        roi_px = roi_pixels(self.gate.roi, width, height)
+        self.background_frames.mkdir(parents=True, exist_ok=True)
+        path = self.background_frames / f"{self.session}_{job['frame_idx']:06d}.jpg"
+        cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        self.detector._known_for_proposals = []
+        proposals = self.detector._propose({"frame_idx": f"bg_{self.session}_{job['frame_idx']}",
+                                            "image_path": str(path)}, rgb)
+        proposals = [p for p in proposals if in_roi(p["bbox"], roi_px, self.gate.roi_fraction)]
+        new = []
+        if proposals:
+            vectors = self.inference.embedder.embed_crops(rgb, [p["bbox"] for p in proposals],
+                                                          [p.get("polygon") for p in proposals])
+            for proposal, vector in zip(proposals, vectors):
+                feature = NoveltyDetector._combined_feature(rgb, proposal, vector)
+                if all(float(np.dot(feature, old)) < 0.97 for old in new) and \
+                        self.background.max_similarity(feature) < 0.97:   # skip near-duplicates
+                    new.append(feature)
+        if new:
+            self.background.add(np.stack(new))
+            self.background.save()
+        detections = [d for d in job["detections"] if d["confidence"] >= self.display_conf
+                      and (roi_px is None or in_roi(d["bbox"], roi_px, 0.5))]
+        n_det = 0
+        if detections:
+            vectors = self.inference.embedder.embed_crops(rgb, [d["bbox"] for d in detections],
+                                                          [d["polygon"] or None for d in detections])
+            keep = [i for i, v in enumerate(vectors)
+                    if all(float(np.dot(v, old)) < 0.95 for old in self._learned_vectors)]
+            for i in keep:
+                self._learned_vectors.append(vectors[i])
+            n_det = add_background_suppression(self.connection, self.source_key, [vectors[i] for i in keep],
+                                               [self.class_ids.get(detections[i]["class_name"]) for i in keep],
+                                               [detections[i]["bbox"] for i in keep])
+        self.learned["features"] += len(new)
+        self.learned["detections"] += n_det
+        self.learning_remaining -= 1
+        self.stats["last_ms"] = round(1000 * (time.perf_counter() - t0), 1)
+        if self.learning_remaining == 0:
+            print(f"[camera] learned background: {self.learned['features']} object features, "
+                  f"{self.learned['detections']} model detections suppressed (store {len(self.background)})", flush=True)
+        return {"learning": True, **self.learned}
+
     # -- one key frame
     def process(self, job: dict) -> dict:
-        from core.live import suppressed_mask
+        from core.live import centre_inside, roi_pixels, suppressed_mask
 
+        if self.learning_remaining > 0:
+            return self._learn(job)
         t0 = time.perf_counter()
         self.refresh()
         frame_idx, image, blur = job["frame_idx"], job["image"], job["blur"]
@@ -453,7 +545,10 @@ class Analyzer:
                                    (self.video, frame_idx)).fetchone()["id"])
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         detections = job["detections"]
-        shown = [d for d in detections if d["confidence"] >= self.display_conf]
+        roi_px = roi_pixels(self.gate.roi, image.shape[1], image.shape[0])
+        # model detections outside the work area are never stored or asked about
+        shown = [d for d in detections if d["confidence"] >= self.display_conf
+                 and (roi_px is None or centre_inside(d["bbox"], roi_px))]
         vectors = self._embed_tracks(rgb, shown)
         self.stats["embed_ms"] = round(1000 * (time.perf_counter() - t0), 1)
         hidden = suppressed_mask(vectors, self.suppression, self.suppress_threshold)
@@ -487,6 +582,12 @@ class Analyzer:
         novelty_ms = 1000 * (time.perf_counter() - t_nov)
         if novelty.get("skip_reason") == "known_drop":
             self.stats["skipped_known_drop"] += 1
+        dropped = dict(novelty.get("dropped") or {})
+        if novelty.get("containment_removed"):
+            dropped["known part"] = int(novelty["containment_removed"])
+        self.stats["dropped_last"] = dropped
+        for key, value in dropped.items():
+            self.stats["dropped_total"][key] = self.stats["dropped_total"].get(key, 0) + value
         names = {v: k for k, v in self.class_ids.items()}
         for sug in novelty.get("suggestions", []):
             objects.append({"kind": "suggestion", "detection_id": sug.get("detection_id"), "class_id": sug["class_id"],
@@ -507,7 +608,7 @@ class Analyzer:
         self.stats["avg_ms"] = round(self.stats["avg_ms"] + (elapsed - self.stats["avg_ms"]) / n, 1)
         result = {"frame_idx": frame_idx, "frame_id": frame_id, "time": time.time(), "objects": objects,
                   "surfaced_clusters": surfaced, "pending_clusters": sum(c.get("status") == "pending" for c in clusters),
-                  "skip_reason": novelty.get("skip_reason"), "analysis_ms": round(elapsed, 1),
+                  "skip_reason": novelty.get("skip_reason"), "analysis_ms": round(elapsed, 1), "dropped": dropped,
                   "proposal_counts": novelty.get("proposal_counts", {})}
         self.result = result
         atomic_write_json(self.latest / "keyframe.json", {
@@ -561,6 +662,14 @@ def run(args, config: dict) -> int:
     interval = args.analyze_every if args.analyze_every is not None else float(config.get("live_analyze_every", 0.7))
     blur_threshold = float(config.get("live_blur_threshold", config["blur_threshold"]))
     session = datetime.now().strftime("%Y%m%d_%H%M%S")
+    from core.config import CONFIG_PATH
+    from core.live import centre_inside, get_roi, roi_pixels, source_key as make_source_key
+
+    key = make_source_key(str(args.source))
+    fixed_roi = [float(v) for v in args.roi.split(",")] if args.roi else None
+    roi = fixed_roi or get_roi(key, config)
+    config_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
+    requests_path = out / "requests" / "learn_background.json"
 
     analyzer = None
     if analysis == "off":
@@ -573,18 +682,20 @@ def run(args, config: dict) -> int:
         model, device = inference.model, inference.device
         ensure_model_classes(inference.connection, inference.model.names.values())
         model.predict(np.zeros((imgsz, imgsz, 3), np.uint8), imgsz=imgsz, device=device, verbose=False)
-        analyzer = Analyzer(inference, config, session, out, conf)
+        analyzer = Analyzer(inference, config, session, out, conf, source_key=key, roi=roi)
         if analysis == "thread":
             analyzer.start()
     names = {int(k): v for k, v in model.names.items()}
     model_name = model_path.stem
     print(f"[camera] source={args.source} ({source.kind}) model={model_path.name} device={device} "
-          f"imgsz={imgsz} conf={conf} analysis={analysis} session={session}", flush=True)
+          f"imgsz={imgsz} conf={conf} analysis={analysis} session={session} work_area={roi}", flush=True)
 
     raw_dir = out / "raw" / session
     if args.record:
         raw_dir.mkdir(parents=True, exist_ok=True)
 
+    if analyzer is not None and args.learn_background:
+        analyzer.start_learning(args.learn_background)
     stopper = Stopper()
     started = time.time()
     frame_times: deque[float] = deque(maxlen=30)
@@ -611,6 +722,19 @@ def run(args, config: dict) -> int:
             if t0 - last_control > 0.5:
                 debug = bool(_read_json(control_path).get("debug", args.debug))
                 last_control = t0
+                if not fixed_roi and CONFIG_PATH.exists() and CONFIG_PATH.stat().st_mtime != config_mtime:
+                    config_mtime = CONFIG_PATH.stat().st_mtime   # work area changed in the dashboard
+                    from core.config import load_config as _load_config
+                    roi = get_roi(key, _load_config())
+                    if analyzer is not None:
+                        analyzer.gate.roi = roi
+                    print(f"[camera] work area {roi}", flush=True)
+                if analyzer is not None and requests_path.exists():
+                    request = _read_json(requests_path)
+                    requests_path.unlink(missing_ok=True)
+                    if request.get("source_key", key) == key:
+                        analyzer.start_learning(int(request.get("keyframes", 8)))
+                        print(f"[camera] learning background for {analyzer.learning_remaining} key frames", flush=True)
 
             detected = frame_count % detect_every == 0
             dt = 0.0
@@ -625,7 +749,9 @@ def run(args, config: dict) -> int:
                 last_detect_frame = frame_count
 
                 # key frame for analysis: every `interval` s on a sharp frame, only when the analyzer is free
-                if analyzer is not None and time.time() - last_submit >= interval and not (analysis == "thread" and analyzer.busy):
+                learning = analyzer is not None and analyzer.learning_remaining > 0
+                wait = min(interval, float(config.get("live_learn_interval", 0.4))) if learning else interval
+                if analyzer is not None and time.time() - last_submit >= wait and not (analysis == "thread" and analyzer.busy):
                     small = cv2.resize(frame, (1620, int(frame.shape[0] * 1620 / frame.shape[1]))) if frame.shape[1] != 1620 else frame
                     last_blur = blur_score(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))  # calibrated on 1620-px frames
                     if last_blur <= blur_threshold:
@@ -637,7 +763,10 @@ def run(args, config: dict) -> int:
                         analyzer.stats["skipped_blur"] += 1
 
             suppressed_tracks = analyzer.suppressed_tracks if analyzer else set()
+            roi_px = roi_pixels(roi, frame.shape[1], frame.shape[0])
             shown = [d for d in tracked if d["confidence"] >= conf]
+            outside = [d for d in shown if roi_px is not None and not centre_inside(d["bbox"], roi_px)]
+            shown = [d for d in shown if d not in outside]
             visible = [d for d in shown if d["track_id"] is None or d["track_id"] not in suppressed_tracks]
             hidden = [d for d in shown if d not in visible]
             counts: dict[str, int] = {}
@@ -649,6 +778,7 @@ def run(args, config: dict) -> int:
 
             analysis_result = analyzer.result if analyzer else None
             overlays = overlays_from(analysis_result, suppressed_tracks, debug)
+            overlays += [dict(d, kind="outside") for d in outside]
             if debug:
                 overlays += [dict(d, kind="suppressed") for d in hidden]
             n_novel = sum(o["kind"] == "novel" for o in overlays)
@@ -657,7 +787,10 @@ def run(args, config: dict) -> int:
             if analyzer is not None:
                 surfaced = len(analysis_result["surfaced_clusters"]) if analysis_result else 0
                 info = f"? {n_novel}  suggested {n_sugg}  hidden {len(hidden)}" + (f"  NEW PART x{surfaced}" if surfaced else "")
-            annotated = draw(frame, visible, counts, fps, model_name, stale=not detected, overlays=overlays, info=info)
+                if analyzer.learning_remaining > 0:
+                    info = f"LEARNING BACKGROUND ({analyzer.learning_remaining} key frames left)"
+            annotated = draw(frame, visible, counts, fps, model_name, stale=not detected, overlays=overlays, info=info,
+                             roi_px=roi_px)
             ok, jpg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
             if ok:
                 atomic_write_bytes(latest / "frame.jpg", jpg.tobytes())
@@ -665,7 +798,7 @@ def run(args, config: dict) -> int:
                 "frame": frame_count, "detected_at_frame": last_detect_frame, "time": time.time(),
                 "width": int(frame.shape[1]), "height": int(frame.shape[0]),
                 "counts": counts, "detections": visible,
-                "suppressed": hidden, "overlays": overlays})
+                "suppressed": hidden, "outside_roi": outside, "overlays": overlays})
             status = {
                 "running": True, "pid": os.getpid(), "time": time.time(), "started": started,
                 "source": str(args.source), "source_kind": source.kind, "session": session,
@@ -673,7 +806,8 @@ def run(args, config: dict) -> int:
                 "model_name": model_name, "device": device, "imgsz": imgsz, "conf": conf,
                 "fps": round(fps, 2), "detect_ms": round(1000 * (t_detect or 0), 1),
                 "detect_every": detect_every, "frame_count": frame_count + 1, "detect_count": detect_count,
-                "counts": counts, "hidden": len(hidden), "debug": debug,
+                "counts": counts, "hidden": len(hidden), "outside_roi": len(outside), "debug": debug,
+                "source_key": key, "work_area": roi,
                 "recording": str(raw_dir) if args.record else None}
             if analyzer is not None:
                 status["analysis"] = {
@@ -682,7 +816,10 @@ def run(args, config: dict) -> int:
                     **analyzer.stats,
                     "surfaced_clusters": analysis_result["surfaced_clusters"] if analysis_result else [],
                     "pending_clusters": analysis_result["pending_clusters"] if analysis_result else 0,
-                    "last_keyframe": analysis_result["frame_idx"] if analysis_result else None}
+                    "last_keyframe": analysis_result["frame_idx"] if analysis_result else None,
+                    "background": {"features": len(analyzer.background), "learning_remaining": analyzer.learning_remaining,
+                                   "learned": analyzer.learned,
+                                   "suppressed_detections": analyzer.bg_suppressed}}
             atomic_write_json(latest / "status.json", status)
 
             # per-frame cost without detection, for auto detect_every
@@ -739,6 +876,9 @@ def parse_args(argv=None):
                         help="key-frame novelty analysis: background thread (default), inline (tests), or off")
     parser.add_argument("--analyze-every", type=float, help="seconds between key frames (default config live_analyze_every)")
     parser.add_argument("--debug", action="store_true", help="draw hidden (suppressed) detections greyed")
+    parser.add_argument("--roi", help="work area x1,y1,x2,y2 normalised 0..1 (default: config live_roi for this source)")
+    parser.add_argument("--learn-background", type=int, default=0, metavar="N",
+                        help="start by learning the background for N key frames (scene must be empty)")
     parser.add_argument("--record", type=int, default=0, metavar="N", help="save every Nth raw frame (0 = off)")
     parser.add_argument("--out", default="data/live")
     parser.add_argument("--loop", action="store_true", help="loop a video file / image folder")

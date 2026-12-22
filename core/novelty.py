@@ -47,6 +47,10 @@ class NoveltyDetector:
             self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.state.setdefault("known_count_history", [])
         self.skip_counts = {"blur": 0, "known_drop": 0}
+        # optional extra proposal filter (live camera: work area, learned background, shape), with
+        # .geometry(proposals, image_shape) -> (kept, {reason: n}) before embedding and
+        # .feature(proposal) -> reason | None after embedding
+        self.proposal_gate = None
         self._upgrade_cluster_state()
 
     def _upgrade_cluster_state(self) -> None:
@@ -245,7 +249,7 @@ class NoveltyDetector:
             if not 300 <= area <= 15000:
                 continue
             aspect = max(bw, bh) / max(min(bw, bh), 1)
-            if aspect < float(self.config.get("proposal_min_aspect", 1.1)) or aspect > 4.0:
+            if aspect < float(self.config.get("proposal_min_aspect", 1.1)) or aspect > float(self.config.get("proposal_max_aspect", 4.0)):
                 continue
             component = (labels[y:y + bh, x:x + bw] == idx).astype(np.uint8) * 255
             contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -282,7 +286,8 @@ class NoveltyDetector:
             aspect = max(x2 - x1, y2 - y1) / max(min(x2 - x1, y2 - y1), 1)
             polygon_area = abs(float(cv2.contourArea(np.asarray(proposal["polygon"], dtype=np.float32))))
             solidity = polygon_area / max(area, 1)
-            if (150 <= area <= frame_area * 0.05 and float(self.config.get("proposal_min_aspect", 1.1)) <= aspect <= 4.0
+            if (150 <= area <= frame_area * 0.05
+                    and float(self.config.get("proposal_min_aspect", 1.1)) <= aspect <= float(self.config.get("proposal_max_aspect", 4.0))
                     and 0.35 <= solidity <= 0.95):
                 proposals.append(proposal)
         return proposals
@@ -503,18 +508,30 @@ class NoveltyDetector:
                 proposals.append(proposal)
         containment_removed = len(proposal_candidates) - len(proposals)
         proposals = self.filter_proposals(proposals, known_detections, image.shape)
+        dropped: dict[str, int] = {}
+        if self.proposal_gate is not None:
+            proposals, dropped = self.proposal_gate.geometry(proposals, image.shape)
+            dropped = dict(dropped)
         self.last_proposals_after_filters = proposals
         boxes = [p["bbox"] for p in proposals]
         polygons = [p["polygon"] for p in proposals]
         embeddings = self.inference.embedder.embed_crops(image, boxes, polygons)
+        kept = []
         for proposal, vector in zip(proposals, embeddings):
             proposal["embedding"] = vector
             proposal["cluster_embedding"] = self._combined_feature(image, proposal, vector)
             proposal["max_similarity"] = self.prototypes.max_similarity_to_known(vector)
+            if self.proposal_gate is not None:
+                reason = self.proposal_gate.feature(proposal)
+                if reason:
+                    dropped[reason] = dropped.get(reason, 0) + 1
+                    continue
             proposal["suggestion"] = suggest_detection(
                 self.prototypes, vector, self.inference.connection,
                 threshold=float(self.config["suggest_threshold"]),
                 color_hint=self._colour_hint(image,proposal))
+            kept.append(proposal)
+        proposals = kept
         track_frame = []
         novel = []
         suggestions = []
@@ -532,6 +549,8 @@ class NoveltyDetector:
             proposal["track_id"] = track_id
             track_frame.append({"bbox": proposal["bbox"], "track_id": track_id})
             is_ignored = self.prototypes.is_ignored(proposal["cluster_embedding"], thr=0.80)
+            if is_ignored:
+                dropped["ignored"] = dropped.get("ignored", 0) + 1
             if proposal["max_similarity"] >= threshold or is_ignored:
                 continue
             detection_id = self._persist_detection(frame["frame_idx"], proposal_idx, proposal) if self.persist else None
@@ -586,6 +605,6 @@ class NoveltyDetector:
         return {"proposals": proposals, "novel": novel, "suggestions": suggestions,
                 "clusters": self.state["clusters"],
                 "proposal_counts": proposal_counts, "containment_removed": containment_removed,
-                "removed_by_containment": removed_by_containment,
+                "removed_by_containment": removed_by_containment, "dropped": dropped,
                 "skip_reason": None, "known_count": known_count,
                 "surfaced_count": len(surfaced), "pending_count": len(pending)}

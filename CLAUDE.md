@@ -76,6 +76,9 @@ python -m core.camera_worker --source data/annotations/ezyZip-2 --loop   # folde
 #   every live_analyze_every s a sharp key frame -> data/live/frames/<session>/ + DB (frame.source='camera',
 #   video 'camera-<session>'), novelty (FastSAM+blobs), suggestions, suppression; --analysis off|sync|thread
 #   it writes to config db_path (data/hitl.db) -> use BRICKLOOP_DB/PROTOTYPES/CACHE for experiments
+#   work area: config live_roi {source_key: [x1,y1,x2,y2] normalised} (dashboard writes it; --roi overrides)
+#   learned background: data/live/background/<source>/background.npz + suppression rows reason='background'
+#   (--learn-background N, or the dashboard button); proposal gate = core/live.py ProposalGate
 
 pytest -q
 ```

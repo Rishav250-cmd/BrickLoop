@@ -179,6 +179,11 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
                         ("hard_negative", "INTEGER NOT NULL DEFAULT 0"), ("split", "TEXT")):
         if column not in frame_columns:  # live camera bookkeeping (core/live.py)
             connection.execute(f"ALTER TABLE frame ADD COLUMN {column} {ddl}")
+    suppression_columns = {row[1] for row in connection.execute("PRAGMA table_info(suppression)")}
+    if "reason" not in suppression_columns:   # 'user' (Not a part) or 'background' (Learn background)
+        connection.execute("ALTER TABLE suppression ADD COLUMN reason TEXT NOT NULL DEFAULT 'user'")
+    if "source_key" not in suppression_columns:
+        connection.execute("ALTER TABLE suppression ADD COLUMN source_key TEXT")
     if "session" not in label_columns:
         connection.execute("ALTER TABLE label ADD COLUMN session TEXT")
     _ensure_pending_clusters(connection)
