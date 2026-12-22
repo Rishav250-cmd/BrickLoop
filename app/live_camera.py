@@ -500,6 +500,111 @@ def _render_work_area(connection, config, source: str, pid: int | None, status: 
                    + ("" if running else " · start the camera with “Find new parts” to learn"))
 
 
+@st.cache_data(show_spinner=False, max_entries=4)
+def _pending(db_path: str, cache_dir: str, prototypes_dir: str, stamp: tuple) -> list[dict]:
+    """Frames rejected by the clean-frame rule (cached until labels, answers, frames or memory change)."""
+    from core.config import load_config
+    from core.db import init_db
+    from train.live_dataset import pending_frames
+
+    cfg = {**load_config(), "db_path": db_path, "cache_dir": cache_dir, "prototypes_dir": prototypes_dir}
+    con = init_db(db_path)
+    try:
+        return pending_frames(con, cfg)
+    finally:
+        con.close()
+
+
+def _pending_stamp(connection, config) -> tuple:
+    q = lambda sql: connection.execute(sql).fetchone()[0]
+    proto = Path(config["prototypes_dir"]) / "prototypes.npz"
+    return (q("SELECT COUNT(*) FROM frame WHERE source='camera'"), q("SELECT COUNT(*) FROM label"),
+            q("SELECT COUNT(*) || ':' || COALESCE(SUM(undone), 0) FROM correction"),
+            q("SELECT group_concat(id || status) FROM novel_cluster"), q("SELECT COUNT(*) FROM detection WHERE deleted=0"),
+            proto.stat().st_mtime if proto.exists() else 0)
+
+
+def _pending_image(frame: dict, blockers: list[dict], width: int = 560):
+    image = cv2.imread(frame["image_path"])
+    if image is None:
+        return None
+    for i, b in enumerate(blockers, 1):
+        row = b.get("bbox")
+        if not row:
+            continue
+        x1, y1, x2, y2 = (int(v) for v in row)
+        colour = (0, 200, 255) if b["kind"] == "suggestion" else (255, 255, 255) if b["kind"] == "proposal" else (0, 0, 255)
+        cv2.rectangle(image, (x1, y1), (x2, y2), colour, 3)
+        cv2.putText(image, str(i), (x1 + 3, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.8, colour, 2)
+    scale = width / image.shape[1]
+    image = cv2.resize(image, None, fx=scale, fy=scale)
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
+def _render_pending(connection, config, worker_running: bool) -> None:
+    """Pending answers: key frames the clean-frame rule rejects, with the reason and one-click answers."""
+    st.subheader("Pending answers")
+    show = st.toggle("Show frames that need an answer before they can be trained on", value=not worker_running,
+                     key="pending_show", help="Off while the camera runs: the list is recomputed whenever answers change")
+    if not show:
+        return
+    with st.spinner("Checking key frames against the clean-frame rule…"):
+        pending = _pending(str(config["db_path"]), str(config["cache_dir"]), str(config["prototypes_dir"]),
+                           _pending_stamp(connection, config))
+    actionable = [f for f in pending if any(b["kind"] in ("suggestion", "detection", "proposal") for b in f["blockers"])]
+    blurred = len(pending) - len(actionable)
+    if not actionable:
+        st.success("No pending answers: every sharp key frame is accounted for." +
+                   (f" ({blurred} blurred frames are excluded; nothing to answer.)" if blurred else ""))
+        return
+    with_labels = sum(f["n_verified"] > 0 for f in actionable)
+    from collections import Counter
+    from train.live_dataset import blocker_text
+    top = Counter(t for f in actionable if f["n_verified"] for t in {blocker_text(b) for b in f["blockers"]})
+    st.caption(f"{len(actionable)} frames rejected ({with_labels} hold your verified labels and are listed first)"
+               + (f"; {blurred} blurred frames excluded" if blurred else "") +
+               ". Confirm all = every suggestion / unverified detection in the frame is right. Not a part = every "
+               "open proposal is background; for a proposal of a novelty cluster the whole cluster is ignored, "
+               "which also clears its other frames.")
+    if top:
+        st.caption("Most labelled frames are blocked by: " + "; ".join(f"{t} ({n})" for t, n in top.most_common(5)))
+    per_page = 6
+    pages = max(1, (len(actionable) + per_page - 1) // per_page)
+    page = st.number_input("Page", 1, pages, 1, key="pending_page", help=f"{pages} pages") if pages > 1 else 1
+    for f in actionable[(page - 1) * per_page: page * per_page]:
+        frame, blockers = f["frame"], f["blockers"]
+        bboxes = {int(r["id"]): json.loads(r["bbox"]) for r in connection.execute(
+            f"SELECT id, bbox FROM detection WHERE id IN ({','.join(str(int(b['detection_id'])) for b in blockers if b.get('detection_id')) or 0})")}
+        for b in blockers:
+            b["bbox"] = bboxes.get(b.get("detection_id"))
+        n_confirm = sum(b["kind"] in ("suggestion", "detection") for b in blockers)
+        props = [b for b in blockers if b["kind"] == "proposal"]
+        clusters = sorted({b["cluster_id"] for b in props if b.get("cluster_id") is not None})
+        left, right = st.columns([3, 2])
+        image = _pending_image(frame, blockers)
+        if image is not None:
+            left.image(image, width="stretch")
+        right.markdown(f"**{frame['video']} · key frame {frame['frame_idx']}** · {frame.get('split') or 'train'} split"
+                       + (f" · {f['n_verified']} verified" if f["n_verified"] else ""))
+        right.markdown("\n".join(
+            f"{i}. {b['reason']}" + (f" · {b['name']}" if b.get("name") else "")
+            + (f" · cluster {b['cluster_id']} ({b.get('cluster_status')})" if b.get("cluster_id") is not None else "")
+            for i, b in enumerate(blockers, 1)))
+        key = f"pending_{frame['id']}"
+        b1, b2 = right.columns(2)
+        if b1.button(f"Confirm all ({n_confirm})", key=f"{key}_confirm", disabled=not n_confirm, width="stretch"):
+            done = live.answer_pending_frame(connection, blockers, "confirm", config=config)
+            _after_action(connection, f"Confirmed {done['confirmed']} object(s) in key frame {frame['frame_idx']}.")
+        label = f"Not a part ({len(props)})" + (f" · cluster {', '.join(map(str, clusters))}" if clusters else "")
+        if b2.button(label, key=f"{key}_nap", disabled=not props, width="stretch"):
+            done = live.answer_pending_frame(connection, blockers, "not_a_part", config=config)
+            msg = f"Not a part: {done['not_a_part']} proposal(s)"
+            if done["clusters_ignored"]:
+                msg += f", clusters {', '.join(map(str, done['clusters_ignored']))} ignored on all frames"
+            _after_action(connection, msg + ".")
+        st.divider()
+
+
 def render(connection, config):
     st.caption("The deployed model (config current_model) on a live camera, a video file, an image folder or a phone "
                "stream URL, in a separate worker process. Every ~1 s a sharp key frame is analysed for unknown "
@@ -549,3 +654,5 @@ def render(connection, config):
             _render_frozen(connection, config, frozen, debug)
     elif status:
         b.caption("Start with “Find new parts” on to get key-frame analysis, the banner and Freeze frame.")
+
+    _render_pending(connection, config, pid is not None)

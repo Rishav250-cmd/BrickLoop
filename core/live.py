@@ -242,37 +242,139 @@ def confirm_all(connection: sqlite3.Connection, items: list[tuple[int, int]], *,
     return len(items)
 
 
-# ---------------------------------------------------------------- retrain bookkeeping
-def assign_splits(connection: sqlite3.Connection, test_fraction: float | None = None) -> dict[str, int]:
-    """Fill label.session for camera labels and give each newly verified camera frame a split.
+def answer_pending_frame(connection: sqlite3.Connection, blockers: list[dict], action: str, *, user: str = "demo",
+                         config: dict | None = None) -> dict:
+    """One click on a frame rejected by the clean-frame rule (train/live_dataset.pending_frames).
 
-    Per class, a frame becomes 'test' when that keeps the class's test share at or below test_fraction
-    (every 5th verified frame of a class at 0.2). Split is per frame, so a test frame is never trained on.
+    action 'confirm': every unconfirmed suggestion / unverified detection in the frame is confirmed as its class.
+    action 'not_a_part': every open proposal is background: a proposal of a novelty cluster ignores the whole
+    cluster (its answer then applies to all past and future frames), any other proposal gets "Not a part".
     """
-    if test_fraction is None:
-        test_fraction = float(load_config().get("live_test_fraction", 0.2))
+    from core.actions import ignore_cluster
+
+    config = config or load_config()
+    done = {"confirmed": 0, "clusters_ignored": [], "not_a_part": 0}
+    if action == "confirm":
+        items = [(int(b["detection_id"]), int(b["class_id"])) for b in blockers
+                 if b["kind"] in ("suggestion", "detection") and b.get("class_id") is not None]
+        done["confirmed"] = confirm_all(connection, items, user=user, config=config)
+    elif action == "not_a_part":
+        for b in blockers:
+            if b["kind"] != "proposal":
+                continue
+            cid = b.get("cluster_id")
+            if cid is not None:
+                if cid in done["clusters_ignored"]:
+                    continue
+                row = connection.execute("SELECT status FROM novel_cluster WHERE id=?", (cid,)).fetchone()
+                if row is not None and row["status"] not in ("ignored", "labelled"):
+                    ignore_cluster(connection, int(cid), b.get("video") or "", config=config)
+                    done["clusters_ignored"].append(cid)
+                    continue
+            not_a_part_proposal(connection, int(b["detection_id"]), user=user, config=config)
+            done["not_a_part"] += 1
+    else:
+        raise ValueError(f"unknown action {action}")
+    return done
+
+
+# ---------------------------------------------------------------- retrain bookkeeping
+def _seconds(value, fallback: float) -> float:
+    from datetime import datetime as _dt
+    try:
+        return _dt.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        return float(fallback)
+
+
+def assign_splits(connection: sqlite3.Connection, test_fraction: float | None = None,
+                  gap_s: float | None = None) -> dict[str, int]:
+    """Time-block train/test split of camera frames, per session.
+
+    For every class with verified labels in a session, the last test_fraction of the key frames it appears
+    in (at least 1 frame once it has >= 3) form one contiguous test block. Frames inside any test block are
+    'test'; frames within gap_s seconds of a block are 'gap' (neither trained nor tested: neighbouring key
+    frames are near-duplicates); all other frames are 'train'. Frames locked by an exported dataset keep
+    their split. Also fills label.session for camera labels.
+    """
+    cfg = load_config()
+    test_fraction = float(cfg.get("live_test_fraction", 0.2) if test_fraction is None else test_fraction)
+    gap_s = float(cfg.get("live_split_gap_s", 3.0) if gap_s is None else gap_s)
     connection.execute(
         """UPDATE label SET session=(SELECT f.session FROM detection d JOIN frame f ON f.id=d.frame_id
                                      WHERE d.id=label.detection_id)
            WHERE session IS NULL AND EXISTS (SELECT 1 FROM detection d JOIN frame f ON f.id=d.frame_id
                                              WHERE d.id=label.detection_id AND f.source='camera')""")
-    rows = connection.execute(
-        """SELECT f.id AS frame_id, MIN(l.id) AS first_label, l.class_id FROM label l
-           JOIN detection d ON d.id=l.detection_id JOIN frame f ON f.id=d.frame_id
-           WHERE l.verified=1 AND f.source='camera' AND f.split IS NULL
-           GROUP BY f.id ORDER BY first_label""").fetchall()
-    assigned = {"train": 0, "test": 0}
-    for row in rows:
-        stats = connection.execute(
-            """SELECT COUNT(DISTINCT f.id) AS n, COUNT(DISTINCT CASE WHEN f.split='test' THEN f.id END) AS n_test
-               FROM label l JOIN detection d ON d.id=l.detection_id JOIN frame f ON f.id=d.frame_id
-               WHERE l.verified=1 AND l.class_id=? AND f.source='camera' AND f.split IS NOT NULL""",
-            (row["class_id"],)).fetchone()
-        split = "test" if (stats["n_test"] + 1) / (stats["n"] + 1) <= test_fraction + 1e-9 else "train"
-        connection.execute("UPDATE frame SET split=? WHERE id=?", (split, row["frame_id"]))
-        assigned[split] += 1
+    counts = {"train": 0, "test": 0, "gap": 0}
+    sessions = [r[0] for r in connection.execute(
+        "SELECT DISTINCT session FROM frame WHERE source='camera' AND session IS NOT NULL")]
+    for session in sessions:
+        frames = connection.execute(
+            "SELECT id, frame_idx, captured_at, split, split_locked FROM frame WHERE source='camera' AND session=?",
+            (session,)).fetchall()
+        times = {r["id"]: _seconds(r["captured_at"], r["frame_idx"]) for r in frames}
+        labelled = connection.execute(
+            """SELECT DISTINCT l.class_id, f.id AS frame_id FROM label l JOIN detection d ON d.id=l.detection_id
+               JOIN frame f ON f.id=d.frame_id WHERE l.verified=1 AND f.source='camera' AND f.session=?""",
+            (session,)).fetchall()
+        by_class: dict[int, list[int]] = {}
+        for row in labelled:
+            by_class.setdefault(int(row["class_id"]), []).append(int(row["frame_id"]))
+        blocks = []
+        for frame_ids in by_class.values():
+            ordered = sorted(frame_ids, key=lambda fid: times[fid])
+            n = len(ordered)
+            k = max(1, round(test_fraction * n)) if n >= 3 else 0
+            if k:
+                blocks.append((times[ordered[n - k]], times[ordered[-1]]))
+        for row in frames:
+            if row["split_locked"]:
+                counts[row["split"] or "train"] = counts.get(row["split"] or "train", 0) + 1
+                continue
+            t = times[row["id"]]
+            split = "train"
+            if any(a <= t <= b for a, b in blocks):
+                split = "test"
+            elif any(a - gap_s <= t < a or b < t <= b + gap_s for a, b in blocks):
+                split = "gap"
+            if split != row["split"]:
+                connection.execute("UPDATE frame SET split=? WHERE id=?", (split, row["id"]))
+            counts[split] += 1
     connection.commit()
-    return assigned
+    return counts
+
+
+def class_session_counts(connection: sqlite3.Connection, statuses=("LABELLED", "LEARNING")) -> dict:
+    """{class name: {session: {"verified", "train", "test", "gap"}}} of verified camera labels."""
+    marks = ",".join("?" * len(statuses))
+    rows = connection.execute(
+        f"""SELECT c.name, f.session, COALESCE(f.split, 'train') AS split, COUNT(*) AS n FROM label l
+            JOIN part_class c ON c.id=l.class_id JOIN detection d ON d.id=l.detection_id JOIN frame f ON f.id=d.frame_id
+            WHERE l.verified=1 AND f.source='camera' AND c.status IN ({marks})
+            GROUP BY c.name, f.session, split""", tuple(statuses)).fetchall()
+    out: dict = {}
+    for row in rows:
+        entry = out.setdefault(row["name"], {}).setdefault(row["session"], {"verified": 0, "train": 0, "test": 0, "gap": 0})
+        entry[row["split"]] = entry.get(row["split"], 0) + int(row["n"])
+        entry["verified"] += int(row["n"])
+    return out
+
+
+def check_live_data_rule(per_session_train: dict[str, int], min_instances: int | None = None,
+                         min_sessions: int | None = None) -> dict:
+    """Section-17 data rule for a live class: >= 30 verified TRAIN instances from >= 2 sessions."""
+    cfg = load_config()
+    min_instances = int(cfg.get("live_min_instances", 30) if min_instances is None else min_instances)
+    min_sessions = int(cfg.get("live_min_sessions", 2) if min_sessions is None else min_sessions)
+    total = sum(per_session_train.values())
+    sessions = sorted(s for s, n in per_session_train.items() if n > 0)
+    missing = []
+    if total < min_instances:
+        missing.append(f"{min_instances - total} more verified train instances ({total}/{min_instances})")
+    if len(sessions) < min_sessions:
+        missing.append(f"labels from {min_sessions - len(sessions)} more session(s) ({len(sessions)}/{min_sessions})")
+    return {"passed": not missing, "missing": missing, "reasons": missing, "instances": total,
+            "sessions": sessions, "per_session": dict(per_session_train)}
 
 
 def recount_all(connection: sqlite3.Connection, config: dict | None = None) -> None:

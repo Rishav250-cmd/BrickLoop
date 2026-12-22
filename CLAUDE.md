@@ -80,6 +80,13 @@ python -m core.camera_worker --source data/annotations/ezyZip-2 --loop   # folde
 #   learned background: data/live/background/<source>/background.npz + suppression rows reason='background'
 #   (--learn-background N, or the dashboard button); proposal gate = core/live.py ProposalGate
 
+# retrain from live labels (docs/live_camera.md): clean-frame rule + data rule (>= 30 train inst, >= 2 sessions)
+python train/build_dataset.py --source live --check                     # report only
+python train/build_dataset.py --source live --name live_gear1 --zip     # -> data/retrain/live_gear1(.zip, _live_test/)
+#   Colab: notebooks/retrain_live_colab.ipynb (BASE = current_model, seeds 0/1 -> v5a.pt, v5b.pt)
+python scripts/register_model.py --weights data/weights/v5a.pt --dataset data/retrain/live_gear1 --parent current
+python train/gate.py --test live+heldout --model data/weights/v5a.pt    # then v5b; PASS -> current_model + reload.flag
+
 pytest -q
 ```
 
@@ -94,6 +101,14 @@ pytest -q
 - Live camera: the worker and the dashboard share the DB, prototypes.npz and novel_clusters.json across
   processes. Writes are atomic (tmp + os.replace) and a stored labelled/ignored cluster status is never
   overwritten by the novelty upsert; keep it that way when touching core/novelty.py or core/prototypes.py.
+- Live splits are time blocks per session and class (core/live.py assign_splits; 'gap' frames around a test block
+  are unused); exported frames get frame.split_locked=1 and never move. Live datasets keep the base model's class
+  order and append new classes; gate_live compares by name. The worker hot-swaps the model on a config
+  current_model change (unless started with --weights) or data/live/reload.flag.
+- Live clean-frame rule (train/live_dataset.py LiveAuditor) applies answers retroactively: ignored-cluster members
+  (session JSON + DB example ids) and proposals/unverified detections matching the ignore memory (0.80) are
+  background. v4 detects the conveyor rail bolt as frictionless_pin_2L: such matches become hard negatives.
+  Pending answers (Live camera tab) = train/live_dataset.pending_frames + core/live.answer_pending_frame.
 - Live key frames (~1/s) are near-duplicates: labelling one cluster verifies every sighting (e.g. 98 labels
   for 2 pins in 49 key frames), so n_verified / retrain triggers rise much faster than in replay.
 - `core/infer.py` `_persist`: if a frame already has detections (e.g. from another model in a copied

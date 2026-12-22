@@ -60,3 +60,7 @@ live_background_similarity: 0.65  # novelty feature similarity to the learned em
 live_learn_interval: 0.4          # s between key frames while learning the background (8 key frames ~ 3 s)
 # Live camera work area per source, normalised [x1, y1, x2, y2] (set in the dashboard)
 live_roi: {}
+# Live retraining (step L4)
+live_split_gap_s: 3.0             # s around a test block that are neither trained nor tested
+live_min_instances: 30            # data rule per new class: verified TRAIN instances ...
+live_min_sessions: 2              # ... from at least this many camera sessions

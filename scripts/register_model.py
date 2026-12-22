@@ -30,7 +30,9 @@ def previous_candidate(c, before_id=None):
     return None
 
 
-def register(weights, dataset, db) -> tuple[int,dict,bool]:
+def register(weights, dataset, db, parent='previous') -> tuple[int,dict,bool]:
+    """parent: 'previous' (latest registered candidate, else M0; Day 3) or 'current' (config current_model,
+    the model running live; registered first if missing): live retrains fine-tune the current model."""
     weights=Path(weights).expanduser().resolve(); dataset=Path(dataset).expanduser().resolve()
     if not weights.is_file(): raise SystemExit(f'Weights not found: {weights}')
     if not (dataset/'manifest.json').is_file(): raise SystemExit(f'Dataset manifest not found: {dataset}/manifest.json')
@@ -45,7 +47,13 @@ def register(weights, dataset, db) -> tuple[int,dict,bool]:
         c.execute('UPDATE model_version SET metrics_json=? WHERE id=?',(json.dumps(metrics),existing[0])); c.commit()
         return existing[0],reg,False
     # Parent = the previous candidate (latest registered retrain); the first candidate's parent is M0.
-    parent=previous_candidate(c)
+    if parent=='current':
+        cur_w=Path(cfg.get('current_model',cfg['weights'])); cur_w=(cur_w if cur_w.is_absolute() else ROOT/cur_w).resolve()
+        parent=c.execute('SELECT id FROM model_version WHERE weights_path=? ORDER BY id DESC LIMIT 1',(str(cur_w),)).fetchone()
+        if not parent:
+            parent=(c.execute("INSERT INTO model_version(weights_path,metrics_json,gate_result) VALUES(?,'{}','current model')",(str(cur_w),)).lastrowid,)
+        reg['parent_weights']=str(cur_w)
+    else: parent=previous_candidate(c)
     if not parent:
         parent=c.execute('SELECT id FROM model_version WHERE weights_path=? ORDER BY id DESC LIMIT 1',(str(Path(cfg['m0_weights']).resolve()),)).fetchone()
     if not parent: raise SystemExit('M0 parent is not registered in this database; initialize the configured database first.')
@@ -56,10 +64,11 @@ def register(weights, dataset, db) -> tuple[int,dict,bool]:
 
 def main():
     p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--weights',required=True); p.add_argument('--dataset',required=True,help='dataset folder used for training, e.g. data/retrain/v3_clean'); p.add_argument('--db',default=None); a=p.parse_args()
+    p.add_argument('--weights',required=True); p.add_argument('--dataset',required=True,help='dataset folder used for training, e.g. data/retrain/v3_clean'); p.add_argument('--db',default=None)
+    p.add_argument('--parent',choices=['previous','current'],default='previous',help='current: parent = config current_model (live retrains)'); a=p.parse_args()
     cfg=load_config(); db=Path(a.db or cfg['db_path']); db=db if db.is_absolute() else ROOT/db
-    row_id,reg,created=register(a.weights,a.dataset,db)
+    row_id,reg,created=register(a.weights,a.dataset,db,a.parent)
     rule=reg['data_rule'] or {}
     print(f"{'Registered' if created else 'Updated registration of'} {reg['version']} (model_version id {row_id}) "
-          f"with dataset {reg['dataset_snapshot']}; data rule: {'PASS' if rule.get('passed') else 'FAIL/unknown'} {rule.get('per_video','')}")
+          f"with dataset {reg['dataset_snapshot']}; data rule: {'PASS' if rule.get('passed') else 'FAIL/unknown'} {rule.get('per_video',rule.get('per_class',''))}")
 if __name__=='__main__': main()

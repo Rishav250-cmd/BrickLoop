@@ -176,7 +176,8 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
         connection.execute("ALTER TABLE correction ADD COLUMN undone INTEGER NOT NULL DEFAULT 0")
     frame_columns = {row[1] for row in connection.execute("PRAGMA table_info(frame)")}
     for column, ddl in (("source", "TEXT NOT NULL DEFAULT 'video'"), ("session", "TEXT"), ("captured_at", "TEXT"),
-                        ("hard_negative", "INTEGER NOT NULL DEFAULT 0"), ("split", "TEXT")):
+                        ("hard_negative", "INTEGER NOT NULL DEFAULT 0"), ("split", "TEXT"),
+                        ("roi", "TEXT"), ("split_locked", "INTEGER NOT NULL DEFAULT 0")):
         if column not in frame_columns:  # live camera bookkeeping (core/live.py)
             connection.execute(f"ALTER TABLE frame ADD COLUMN {column} {ddl}")
     suppression_columns = {row[1] for row in connection.execute("PRAGMA table_info(suppression)")}
