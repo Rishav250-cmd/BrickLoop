@@ -11,6 +11,11 @@ Rules (report section 17), every class compared by NAME:
   stability     2 consecutive metric passes for the same new-class set (v5a, then v5b)
 PASS -> new classes AUTO, model deployed, config current_model = candidate, data/live/reload.flag written
 (the running camera worker swaps the model between frames). FAIL -> nothing changes. rollback() undoes a PASS.
+
+Provisional round (dataset built with build_dataset.py --provisional-test): two tables are reported, the
+human-verified test (<name>_live_test/) and the provisional test (<name>_provisional_test/: whole held-out
+sessions labelled by human + propagated answers). The decision uses the provisional table and is stored as
+"PROVISIONAL pass/fail". A provisional PASS is NOT deployed: rerun with --approve to set AUTO + current_model.
 """
 from __future__ import annotations
 
@@ -123,13 +128,16 @@ def evaluate_rows(model, rows, names: list[str], device="mps", imgsz=960, conf=0
 
 
 def evaluate_live(model_path, names, test_dir, datasets, device="mps", imgsz=960, conf=0.5,
-                  heldout_limit: int | None = None) -> dict:
+                  heldout_limit: int | None = None, provisional_dir=None) -> dict:
     from ultralytics import YOLO
 
     model = YOLO(str(model_path))
-    return {"live": evaluate_rows(model, live_test_rows(test_dir, names), names, device, imgsz, conf),
-            "heldout": evaluate_rows(model, heldout_rows_named(datasets, heldout_limit), names, device, imgsz, conf),
-            "model_names": [str(x) for x in (model.names.values() if isinstance(model.names, dict) else model.names)]}
+    out = {"live": evaluate_rows(model, live_test_rows(test_dir, names), names, device, imgsz, conf),
+           "heldout": evaluate_rows(model, heldout_rows_named(datasets, heldout_limit), names, device, imgsz, conf),
+           "model_names": [str(x) for x in (model.names.values() if isinstance(model.names, dict) else model.names)]}
+    if provisional_dir is not None:
+        out["provisional"] = evaluate_rows(model, live_test_rows(provisional_dir, names), names, device, imgsz, conf)
+    return out
 
 
 # ---------------------------------------------------------------- decision
@@ -200,14 +208,22 @@ def _f(m, key):
 
 def format_report_live(cand: dict, base: dict, decision: dict, data_rule: dict | None = None) -> str:
     names, new = cand["live"]["_names"], decision["new_classes"]
-    out = [f"Test frames: live {cand['live']['_frames']} (time-block test split), heldout {cand['heldout']['_frames']} "
-           "(last 10% of the original videos)", ""]
-    for test in ("live", "heldout"):
-        out.append(f"{test}: {'class':22s} {'cand P':>7s} {'cand R':>7s} {'base P':>7s} {'base R':>7s} {'GT':>5s}  check")
+    provisional = "provisional" in cand
+    tests = [("live", "human-verified test" if provisional else "live")] + \
+            ([("provisional", "provisional test (incl. propagated)")] if provisional else []) + [("heldout", "heldout")]
+    decided = "provisional" if provisional else "live"
+    out = [f"Test frames: live {cand['live']['_frames']} (human-verified), "
+           + (f"provisional {cand['provisional']['_frames']} (held-out sessions, human + propagated GT), " if provisional else "")
+           + f"heldout {cand['heldout']['_frames']} (last 10% of the original videos)", ""]
+    for test, title in tests:
+        tag = "  <- DECIDES" if test == decided and provisional else ("  (reported only)" if provisional and test == "live" else "")
+        out.append(f"{title}{tag}")
+        out.append(f"      {'class':22s} {'cand P':>7s} {'cand R':>7s} {'base P':>7s} {'base R':>7s} {'GT':>5s}  check")
         for nm in names:
             c, b = cand[test].get(nm), base[test].get(nm)
             if nm in new:
-                check = "new class (P,R >= 0.95)" if test == "live" else "new class (not in these videos)"
+                check = "new class (not in these videos)" if test == "heldout" else \
+                    ("new class (P,R >= 0.95)" if test == decided else "new class (reported)")
             elif c is None or b is None:
                 check = "n/a"
             else:
@@ -217,7 +233,7 @@ def format_report_live(cand: dict, base: dict, decision: dict, data_rule: dict |
             out.append(f"      {nm:22s} {_f(c, 'precision'):>7s} {_f(c, 'recall'):>7s} {_f(b, 'precision'):>7s} "
                        f"{_f(b, 'recall'):>7s} {gt:5d}  {check}")
         out.append("")
-    out.append("New classes per session (candidate, live test split):")
+    out.append(f"New classes per session (candidate, {'provisional' if provisional else 'live'} test):")
     out.append(f"  {'class':16s} {'session':16s} {'GT':>4s} {'TP':>4s} {'FP':>4s} {'FN':>4s} {'P':>6s} {'R':>6s}")
     for c in new:
         for s, r in decision["per_session"].get(c, {}).items():
@@ -227,7 +243,8 @@ def format_report_live(cand: dict, base: dict, decision: dict, data_rule: dict |
     if data_rule is not None:
         out.append(f"data rule (>= 30 instances, >= 2 sessions per new class): {'PASS' if data_rule.get('passed') else 'FAIL'}")
     out.append(f"stability: {decision['stability_count']}/{decision['stability_required']} consecutive metric-passing retrains")
-    out.append(f"GATE: {'PASS' if decision['passed'] else 'FAIL'}")
+    verdict = "PASS" if decision["passed"] else "FAIL"
+    out.append(f"GATE: {'PROVISIONAL ' if decision.get('provisional') else ''}{verdict}")
     out += [f"  - {r}" for r in decision["reasons"]]
     return "\n".join(out)
 
@@ -300,9 +317,47 @@ def rollback(con: sqlite3.Connection, config_path: Path, live_dir: Path) -> dict
 
 
 # ---------------------------------------------------------------- CLI (called by gate.py --test live+heldout)
+def decide(cand: dict, base: dict, new_classes: list[str], prior: int = 0, consecutive: int = 2,
+           thresholds: dict | None = None) -> dict:
+    """decision_live on the live test, or, for a provisional dataset, on the provisional test (the human-verified
+    table is then evaluated too and stored as decision['human_verified'], for the record only)."""
+    if "provisional" not in cand:
+        return decision_live(cand, base, new_classes, prior, consecutive, **(thresholds or {}))
+    swap = lambda m: {**m, "live": m["provisional"]}
+    decision = decision_live(swap(cand), swap(base), new_classes, prior, consecutive, **(thresholds or {}))
+    human = decision_live(cand, base, new_classes, 0, 1, **(thresholds or {}))
+    decision.update(provisional=True, test="provisional+heldout",
+                    human_verified={"passed": human["current_pass"], "reasons": human["reasons"],
+                                    "per_session": human["per_session"], "confusion": human["confusion"]})
+    return decision
+
+
+def _gate_result(decision: dict) -> str:
+    verdict = "pass" if decision["passed"] else "fail"
+    return ("PROVISIONAL " if decision.get("provisional") else "") + verdict + ": " + json.dumps(decision["reasons"])
+
+
+def approve(con: sqlite3.Connection, row_id: int, config_path: Path, live_dir: Path, previous: str) -> str:
+    """Deploy a stored PROVISIONAL pass (gate.py --approve): AUTO, current_model, reload.flag."""
+    metrics = json.loads(con.execute("SELECT metrics_json FROM model_version WHERE id=?", (row_id,)).fetchone()[0] or "{}")
+    decision = metrics.get("decision") or {}
+    if not decision.get("passed"):
+        raise SystemExit("Nothing to approve: this model has no passing gate result")
+    cand = dict(metrics["candidate"])
+    if decision.get("provisional"):
+        cand["live"] = cand["provisional"]                   # AUTO precision/recall from the table that decided
+    weights = promote_live(con, row_id, cand, decision["new_classes"], config_path, live_dir, previous)
+    metrics = json.loads(con.execute("SELECT metrics_json FROM model_version WHERE id=?", (row_id,)).fetchone()[0])
+    metrics["approved"] = {"by": "gate.py --approve", "provisional": bool(decision.get("provisional"))}
+    con.execute("UPDATE model_version SET metrics_json=?, gate_result=? WHERE id=?",
+                (json.dumps(metrics), _gate_result(decision) + " (approved)", row_id))
+    con.commit()
+    return weights
+
+
 def run(model: str, baseline: str | None, db: Path, config_path: Path, test_dir: str | None = None, device="mps",
         imgsz=960, consecutive=2, heldout_limit: int | None = None, live_dir: Path | None = None, cfg: dict | None = None,
-        thresholds: dict | None = None) -> dict:
+        thresholds: dict | None = None, approve_pass: bool = False) -> dict:
     cfg = cfg or {}
     live_dir = Path(live_dir or ROOT / "data/live")
     model_path = str(Path(model).resolve())
@@ -322,20 +377,31 @@ def run(model: str, baseline: str | None, db: Path, config_path: Path, test_dir:
     names, new_classes = manifest["names"], manifest["new_classes"]
     test_dir = Path(test_dir or manifest.get("live_test_dir") or manifest_path.parent.parent / f"{manifest_path.parent.name}_live_test")
     previous = cfg.get("current_model", cfg.get("weights"))
+    stored = metrics.get("decision") or {}
+    if approve_pass and stored.get("passed") and stored.get("provisional") and not metrics.get("approved"):
+        weights = approve(con, row[0], config_path, live_dir, previous)    # already gated: no re-evaluation
+        print(f"APPROVED provisional pass of model_version {row[0]}: {', '.join(stored['new_classes'])} -> AUTO; "
+              f"current_model = {_rel(weights)} (previous {previous}); the running camera reloads it between frames")
+        con.close()
+        return {"model_version": row[0], "decision": stored, "report": "", "promoted": True}
+    provisional = manifest.get("provisional_test") or None
+    prov_dir = Path(provisional["dir"]) if provisional and provisional.get("dir") else None
     baseline = baseline or registration.get("parent_weights") or previous
     baseline = Path(baseline) if Path(baseline).is_absolute() else ROOT / baseline
     datasets = [ROOT / d if not Path(d).is_absolute() else Path(d) for d in cfg.get("datasets", [])]
-    cand = evaluate_live(model_path, names, test_dir, datasets, device, imgsz, heldout_limit=heldout_limit)
-    base = evaluate_live(baseline, names, test_dir, datasets, device, imgsz, heldout_limit=heldout_limit)
+    cand = evaluate_live(model_path, names, test_dir, datasets, device, imgsz, heldout_limit=heldout_limit,
+                         provisional_dir=prov_dir)
+    base = evaluate_live(baseline, names, test_dir, datasets, device, imgsz, heldout_limit=heldout_limit,
+                         provisional_dir=prov_dir)
     prior = prior_consecutive_passes(con, row[0], new_class=stability_key(new_classes))
-    decision = decision_live(cand, base, new_classes, prior, consecutive, **(thresholds or {}))
+    decision = decide(cand, base, new_classes, prior, consecutive, thresholds)
     data_rule = manifest.get("data_rule")
     if data_rule is not None and not data_rule.get("passed"):
         decision.update(passed=False, current_pass=False, stability_count=0)
         decision["reasons"].append("data rule not met in the training dataset")
     metrics.update(candidate=cand, baseline=base, baseline_model=_rel(baseline), decision=decision, data_rule=data_rule)
     con.execute("UPDATE model_version SET metrics_json=?, gate_result=? WHERE id=?",
-                (json.dumps(metrics), ("pass" if decision["passed"] else "fail") + ": " + json.dumps(decision["reasons"]), row[0]))
+                (json.dumps(metrics), _gate_result(decision), row[0]))
     con.commit()
     gate_dir = ROOT / "data/gate"
     gate_dir.mkdir(parents=True, exist_ok=True)
@@ -343,7 +409,14 @@ def run(model: str, baseline: str | None, db: Path, config_path: Path, test_dir:
     report = format_report_live(cand, base, decision, data_rule)
     print(report)
     result = {"model_version": row[0], "decision": decision, "report": report, "promoted": False}
-    if decision["passed"]:
+    if decision["passed"] and decision.get("provisional") and not approve_pass:
+        print(f"PROVISIONAL PASS: not deployed, current_model stays {previous}. Check the tables above, then run\n"
+              f"  python train/gate.py --test live+heldout --model {_rel(model_path)} --approve")
+    elif decision["passed"] and decision.get("provisional"):
+        weights = approve(con, row[0], config_path, live_dir, previous)
+        print(f"APPROVED: {', '.join(new_classes)} -> AUTO; current_model = {_rel(weights)} (previous {previous})")
+        result["promoted"] = True
+    elif decision["passed"]:
         weights = promote_live(con, row[0], cand, new_classes, config_path, live_dir, previous)
         print(f"PROMOTED: {', '.join(new_classes)} -> AUTO; current_model = {_rel(weights)} "
               f"(previous {previous}); the running camera reloads it between frames")

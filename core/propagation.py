@@ -118,8 +118,8 @@ def walk(frames, dets, start: int, source: dict, answer: tuple, step: int, cfg: 
                      (kind == "background" and best["not_a_part"] is not None)
             if not agrees:
                 break                                                        # conflicting answer: stop
-        elif frame["split"] == "train":                                     # test / gap: human answers only
-            out.append((best["id"], abs(i - start)))
+        elif frame["split"] in ("train", "ptest"):    # test / gap: human answers only ('ptest' = whole session
+            out.append((best["id"], abs(i - start)))  # held out by build_dataset.py --provisional-test)
         prev_box, prev_time, misses = best["bbox"], t, 0
         i += step
     return out

@@ -35,7 +35,8 @@ embeddings, FAISS prototype memory, SQLite, Streamlit, PyTorch (MPS locally, CUD
   `core/live.py` — live actions (suppression, relabel to new name, missed part, splits); colours in `core/colors.py`.
 - `train/` — build_dataset.py, gate.py, retrain.py (local training: do NOT use on the Mac).
 - `scripts/` — simulate_user.py, register_model.py, replay.py, seed_prototypes.py, plot_clicks.py, …
-- `notebooks/retrain_colab.ipynb` — Colab fine-tuning of m0.pt on a dataset zip.
+- `notebooks/retrain_colab.ipynb` — Colab fine-tuning of BASE (current_model) on a dataset zip: two seeds -> vNa/vNb;
+  checks nc/NAMES order, old ids unchanged, train labels for every new class (no hard-coded class counts).
 - `data/` (not in git): annotations/ (3 videos: ezyZip, ezyZip-2, ezyZip-3, YOLO polygon GT),
   m0_dataset/ (M0's 7-class train/val; val = last 10% of each video), hitl.db (dashboard DB,
   model_version registry), sim/ (simulation DBs), retrain/ (dataset snapshots + zips), gate/.
@@ -58,7 +59,7 @@ python train/build_dataset.py --videos all --db data/sim/ezyZip-2/hitl.db --name
 #   --clean keeps only non-blurred frames whose M0 known parts + verified pins == config part_legend
 python scripts/diagnose_dataset.py --dataset data/retrain/v3_clean   # audit labels vs GT (sim only)
 
-# train on Colab: upload the zip + m0.pt to My Drive, set ARCHIVE/OUT_NAME in the first code cell
+# train on Colab: upload the zip + the base model (current_model) to My Drive, set ARCHIVE/BASE/OUT/NAMES in the first code cell
 # of notebooks/retrain_colab.ipynb, run all, download vN.pt into data/weights/
 
 python scripts/register_model.py --weights data/weights/v3.pt --dataset data/retrain/v3_clean   # --dataset required
@@ -83,7 +84,7 @@ python -m core.camera_worker --source data/annotations/ezyZip-2 --loop   # folde
 # retrain from live labels (docs/live_camera.md): clean-frame rule + data rule (>= 30 train inst, >= 2 sessions)
 python train/build_dataset.py --source live --check                     # report only
 python train/build_dataset.py --source live --name live_gear1 --zip     # -> data/retrain/live_gear1(.zip, _live_test/)
-#   Colab: notebooks/retrain_live_colab.ipynb (BASE = current_model, seeds 0/1 -> v5a.pt, v5b.pt)
+#   Colab: notebooks/retrain_colab.ipynb (BASE = current_model, seeds 0/1 -> v5a.pt, v5b.pt)
 python scripts/register_model.py --weights data/weights/v5a.pt --dataset data/retrain/live_gear1 --parent current
 python train/gate.py --test live+heldout --model data/weights/v5a.pt    # then v5b; PASS -> current_model + reload.flag
 
@@ -114,6 +115,13 @@ pytest -q
   undo). Count for training/data rule, never written on test/gap frames. Human counts (n_verified, verified=1)
   exclude them. AUTO detections overlapping a human/propagated label of another class get no label.
 - User class names are snake_case (core.db.canonical_class_name; scripts/rename_classes.py).
+- Provisional test (`build_dataset.py --source live --provisional-test`, used for round live_gear1/v5): whole sessions
+  -> frame.split='ptest' (propagation writes there too), `<name>_provisional_test/` = human + propagated GT; the gate
+  decides on it, stores "PROVISIONAL pass", and deploys only with `gate.py --approve` (or Models-tab Approve).
+- Live test split: >= live_test_target (20) human test instances per new class from >= 2 sessions, else the live
+  build refuses. Dashboard "Test review" tab (app/test_review.py) + core/live_testset.py (progress, whole-session or
+  time-block moves to test, split_locked=2 manual / 1 export, release_dataset). Sessions are static scenes: blocks
+  inside a session are near-duplicates of its train frames; prefer whole sessions or a new recording.
 - Live key frames (~1/s) are near-duplicates: labelling one cluster verifies every sighting (e.g. 98 labels
   for 2 pins in 49 key frames), so n_verified / retrain triggers rise much faster than in replay.
 - `core/infer.py` `_persist`: if a frame already has detections (e.g. from another model in a copied

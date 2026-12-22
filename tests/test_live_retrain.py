@@ -129,7 +129,7 @@ def test_data_rule_refuses_and_says_what_is_missing(tmp_path, capsys):
 def test_live_dataset_build_class_ids_splits_and_zip(tmp_path):
     db = _live_db(tmp_path, {"s1": 25, "s2": 25})
     out = tmp_path / "retrain" / "live_ok"
-    m = build_live(db, out, None, base_weights=M0, replay_n=6, live_dir=tmp_path / "live", make_zip=True)
+    m = build_live(db, out, None, base_weights=M0, replay_n=6, live_dir=tmp_path / "live", make_zip=True, min_test=10)
     names = yaml.safe_load((out / "data.yaml").read_text())["names"]
     assert names[:7] == m["base_names"] and names[7] == "gear_16t" and m["data_rule"]["passed"]
     new_id = names.index("gear_16t")

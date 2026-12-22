@@ -222,6 +222,9 @@ def cluster_membership(con: sqlite3.Connection, cache_dir: Path, videos) -> tupl
     return status, ids, video_of
 
 
+PROPAGATED_SPLITS = ("train", "ptest")      # splits whose frames carry propagated labels (core/propagation.py)
+
+
 class LiveAuditor:
     """Clean-frame rule over camera key frames with every answer applied retroactively:
     proposals of ignored clusters, and open proposals whose novelty feature matches the ignore memory now
@@ -272,10 +275,14 @@ class LiveAuditor:
                 self.retro[f"{kind} matched to Not a part"] += 1
         return out
 
-    def audit(self, frame) -> tuple[list, dict]:
+    def audit(self, frame, allow_propagated: bool | None = None) -> tuple[list, dict]:
+        """allow_propagated defaults to the frame's split: propagated labels exist on 'train' and 'ptest'
+        (provisional test session) frames only."""
         objects = frame_objects(self.con, frame["id"])
+        if allow_propagated is None:
+            allow_propagated = (frame["split"] or "train") in PROPAGATED_SPLITS
         audit = audit_frame(objects, blur=frame["blur_score"], background_ids=self.background_ids(frame, objects),
-                            allow_propagated=(frame["split"] or "train") == "train", **self.ctx)
+                            allow_propagated=allow_propagated, **self.ctx)
         if audit.get("superseded"):
             self.retro["model detections superseded by a human/propagated label (no label)"] += audit["superseded"]
         if not objects and not audit["reason"]:
@@ -349,10 +356,91 @@ def crop_lines(image: np.ndarray, roi, labels, names: list[str]) -> tuple[np.nda
 
 
 # ---------------------------------------------------------------- build
+def select_provisional_sessions(per_session: dict, new_classes: list[str], min_test: int, *,
+                                max_sessions: int = 3, rule=None) -> dict:
+    """Pick whole sessions to hold out as a provisional test set.
+
+    per_session = {session: {class: clean instances (human + propagated)}}. A choice is valid when every new
+    class has >= min_test instances in the held-out sessions AND the data rule still passes on the sessions
+    left for training. Fewest sessions first, then the most recent ones (session names are timestamps).
+    Returns {"sessions", "test", "train_rule", "tried"}; sessions is None when nothing up to max_sessions works.
+    """
+    from itertools import combinations
+
+    rule = rule or check_live_data_rule
+    order = sorted(per_session, reverse=True)                       # newest first
+    tried = {}
+    for k in range(1, max_sessions + 1):
+        valid, why = [], Counter()
+        for combo in combinations(order, k):
+            test = {c: sum(per_session[s].get(c, 0) for s in combo) for c in new_classes}
+            low = [c for c in new_classes if test[c] < min_test]
+            train_rule = {c: rule({s: n.get(c, 0) for s, n in per_session.items() if s not in combo})
+                          for c in new_classes}
+            broken = [c for c, r in train_rule.items() if not r["passed"]]
+            if low:
+                why[f"test < {min_test}: " + ", ".join(low)] += 1
+            elif broken:
+                why["train data rule fails: " + ", ".join(broken)] += 1
+            else:
+                valid.append((combo, test, train_rule))
+        if valid:
+            combo, test, train_rule = valid[0]                     # combinations() keeps newest-first order
+            return {"sessions": sorted(combo), "test": test, "train_rule": train_rule, "tried": tried,
+                    "alternatives": [sorted(v[0]) for v in valid[1:4]]}
+        tried[k] = dict(why.most_common(4))
+    return {"sessions": None, "test": {}, "train_rule": {}, "tried": tried, "alternatives": []}
+
+
+def _hold_out_sessions(con, cfg, auditor, frames, new_classes, min_test, test_sessions, max_sessions, lock=True):
+    """Choose the provisional test sessions from the clean train counts and mark their frames 'ptest', locked
+    at once (split_locked=1) so that a dashboard / worker running assign_splits meanwhile cannot re-split them.
+    Returns (selection, restore rows (split, split_locked, id) to undo the marking)."""
+    per_session = defaultdict(Counter)
+    for frame in frames:
+        if (frame["split"] or "train") != "train":
+            continue
+        _, audit = auditor.audit(frame)
+        if not audit["reason"]:
+            for name, n in audit["new"].items():
+                per_session[frame["session"]][name] += n
+    for (s,) in con.execute("SELECT DISTINCT session FROM frame WHERE source='camera' AND session IS NOT NULL"):
+        per_session.setdefault(s, Counter())
+    if test_sessions:
+        unknown = sorted(set(test_sessions) - set(per_session))
+        if unknown:
+            raise SystemExit(f"Unknown session(s) for --test-sessions: {', '.join(unknown)}")
+        rest = {s: n for s, n in per_session.items() if s not in test_sessions}
+        selection = {"sessions": sorted(test_sessions), "tried": {}, "alternatives": [], "chosen_by": "user",
+                     "test": {c: sum(per_session[s].get(c, 0) for s in test_sessions) for c in new_classes},
+                     "train_rule": {c: check_live_data_rule({s: n.get(c, 0) for s, n in rest.items()}) for c in new_classes}}
+    else:
+        selection = select_provisional_sessions(per_session, new_classes, min_test, max_sessions=max_sessions)
+        selection["chosen_by"] = "auto"
+    selection["candidates"] = {s: {c: n for c, n in per_session[s].items() if n} for s in sorted(per_session)}
+    restore = []
+    if selection["sessions"]:
+        marks = ",".join("?" * len(selection["sessions"]))
+        restore = [(r["split"], r["split_locked"], r["id"]) for r in con.execute(
+            f"SELECT id, split, split_locked FROM frame WHERE source='camera' AND session IN ({marks})", selection["sessions"])]
+        locked = [r for r in restore if r[1] == 1]
+        if locked:
+            raise SystemExit(f"{len(locked)} frames of {', '.join(selection['sessions'])} are locked by an exported dataset; "
+                             "release it first (--overwrite of that dataset) or pick other --test-sessions")
+        con.execute(f"UPDATE frame SET split='ptest', split_locked=? WHERE source='camera' AND session IN ({marks})",
+                    [1 if lock else 0, *selection["sessions"]])
+        con.commit()
+    return selection, restore
+
+
 def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, base_weights=None, replay_n: int = 250,
                val_frac: float = 0.15, oversample: int = 2, augment: bool = True, max_background: int = 30,
                seed: int = 17, make_zip: bool = False, check_only: bool = False, live_dir: Path | None = None,
-               overwrite: bool = False, min_test: int | None = None) -> dict:
+               overwrite: bool = False, min_test: int | None = None, provisional_test: bool = False,
+               test_sessions: list[str] | None = None, provisional_max_sessions: int = 3) -> dict:
+    """provisional_test: hold out whole sessions as a provisional test set (split 'ptest', labels = human +
+    propagated, never trained on) instead of requiring >= live_test_target human-answered test instances.
+    The sessions are chosen by select_provisional_sessions (or given as test_sessions)."""
     cfg = load_config()
     from core.db import init_db
 
@@ -370,6 +458,41 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
         """SELECT id, session, frame_idx, image_path, blur_score, split, roi, captured_at, video FROM frame
            WHERE source='camera' ORDER BY session, captured_at, frame_idx""").fetchall()
     auditor = LiveAuditor(con, cfg, names, base_names, new_classes, class_names)
+    min_test = int(cfg.get("live_test_target", 20) if min_test is None else min_test)
+    min_sessions = int(cfg.get("live_min_sessions", 2))
+
+    released = False
+    if out.exists() and not check_only:                    # fail fast, and free the old export's frames first
+        if not overwrite:
+            raise SystemExit(f"{out} already exists; pick another --name or pass --overwrite")
+        from core.live_testset import release_dataset
+        try:
+            release_dataset(con, out)              # refuses if it was zipped or a model was registered on it
+        except ValueError as exc:
+            raise SystemExit(f"Cannot overwrite {out.name}: {exc}")
+        released = True
+        assign_splits(con)
+        propagation = propagate(con, config=cfg)
+        frames = con.execute(
+            """SELECT id, session, frame_idx, image_path, blur_score, split, roi, captured_at, video FROM frame
+               WHERE source='camera' ORDER BY session, captured_at, frame_idx""").fetchall()
+
+    provisional, restore = None, []
+    if provisional_test:
+        provisional, restore = _hold_out_sessions(con, cfg, auditor, frames, new_classes, min_test, test_sessions,
+                                                  provisional_max_sessions, lock=True)
+        if provisional["sessions"]:
+            propagation = propagate(con, config=cfg)       # the held-out sessions are now 'ptest': labelled in full
+            frames = con.execute(
+                """SELECT id, session, frame_idx, image_path, blur_score, split, roi, captured_at, video FROM frame
+                   WHERE source='camera' ORDER BY session, captured_at, frame_idx""").fetchall()
+            auditor = LiveAuditor(con, cfg, names, base_names, new_classes, class_names)
+
+    def undo_hold_out():                                   # check / refusal: put the sessions back as they were
+        if restore:
+            con.executemany("UPDATE frame SET split=?, split_locked=? WHERE id=?", restore)
+            con.commit()
+            propagate(con, config=cfg)
 
     verified = defaultdict(lambda: defaultdict(Counter))     # class -> session -> split -> instances (before clean rule)
     for row in con.execute(
@@ -386,7 +509,7 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
     blocked_by_class = defaultdict(Counter)                  # class -> reason -> rejected frames showing it
 
     sessions = defaultdict(lambda: {"frames": Counter(), "kept": Counter(), "rejected": Counter()})
-    kept = {"train": [], "test": []}
+    kept = {"train": [], "test": [], "ptest": [], "ptest_human": []}
     blockers = Counter()
     for frame in frames:
         split = frame["split"] or "train"
@@ -395,6 +518,10 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
         if split == "gap":
             continue
         objects, audit = auditor.audit(frame)
+        if split == "ptest" and not audit["reason"] and audit["new"]:
+            _, human = auditor.audit(frame, allow_propagated=False)   # also human-verified GT on its own?
+            if not human["reason"]:
+                kept["ptest_human"].append({"frame": dict(frame), **human})
         if audit["reason"]:
             s["rejected"][f"{split}: {audit['reason']}"] += 1
             if audit["blockers"] and any(o["label_class"] is not None or _get(o, "prop_class") is not None
@@ -421,16 +548,31 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
             prop_train[name][k["frame"]["session"]] += n
     rules = {c: check_live_data_rule(dict(per_class_train[c])) for c in new_classes}
     test_instances = {c: Counter() for c in new_classes}
-    for k in kept["test"]:
+    for k in kept["test"] + kept["ptest_human"]:            # human-verified test frames
         for name, n in k["new"].items():
             test_instances[name][k["frame"]["session"]] += n
-    min_test = int(cfg.get("live_test_target", 20) if min_test is None else min_test)
-    min_sessions = int(cfg.get("live_min_sessions", 2))
     test_rule = {c: {"instances": sum(test_instances[c].values()),
                      "sessions": sorted(s for s, n in test_instances[c].items() if n),
                      "passed": sum(test_instances[c].values()) >= min_test
                      and len([n for n in test_instances[c].values() if n]) >= (min_sessions if min_test > 0 else 0)}
                  for c in new_classes}
+    if provisional is not None:
+        prov_counts = {c: {"human": 0, "propagated": 0, "sessions": Counter()} for c in new_classes}
+        for k in kept["ptest"] + kept["test"]:
+            for name, n in k["new"].items():
+                p = k.get("new_propagated", {}).get(name, 0) if k["frame"]["split"] == "ptest" else 0
+                prov_counts[name]["human"] += n - p
+                prov_counts[name]["propagated"] += p
+                prov_counts[name]["sessions"][k["frame"]["session"]] += n
+        prov_rule = {c: {"instances": v["human"] + v["propagated"], "human": v["human"], "propagated": v["propagated"],
+                         "sessions": dict(v["sessions"]), "passed": v["human"] + v["propagated"] >= min_test}
+                     for c, v in prov_counts.items()}
+        provisional.update(per_class=prov_rule, min_instances=min_test,
+                           passed=bool(provisional["sessions"]) and all(r["passed"] for r in prov_rule.values()),
+                           frames=len(kept["ptest"]), human_frames=len(kept["ptest_human"]))
+        # the gate decides on this set: it replaces the human test rule for this round
+        test_rule = {c: {"instances": r["instances"], "sessions": sorted(r["sessions"]), "passed": r["passed"]}
+                     for c, r in prov_rule.items()}
     background = spread([k for k in kept["train"] if not k["new"] and k["hard_negatives"]], max_background)
     learned_bg = sorted((live_dir / "background").glob("*/frames/*.jpg"))
     learned_bg = spread(learned_bg, max(0, max_background - len(background)))
@@ -446,8 +588,10 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
         "blocked_frames_by_class": {c: dict(blocked_by_class[c].most_common()) for c in new_classes},
         "propagation": propagation,
         "test_instances_clean": {c: dict(test_instances[c]) for c in new_classes},
-        "test_rule": {"min_instances": min_test, "min_sessions": min_sessions, "per_class": test_rule,
-                      "passed": all(r["passed"] for r in test_rule.values())},
+        "test_rule": {"min_instances": min_test, "min_sessions": 1 if provisional else min_sessions,
+                      "per_class": test_rule, "passed": all(r["passed"] for r in test_rule.values()),
+                      "kind": "provisional" if provisional else "human"},
+        "provisional_test": provisional,
         "blocking_labelled_frames": dict(blockers.most_common()),
         "retroactive_background": dict(auditor.retro),
         "sessions": {s: {k: dict(v) for k, v in d.items()} for s, d in sessions.items()},
@@ -456,37 +600,38 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
         "replay_n": replay_n, "val_frac": val_frac, "oversample": oversample, "augment": augment, "seed": seed,
     }
     if check_only or not manifest["data_rule"]["passed"] or not manifest["test_rule"]["passed"]:
+        undo_hold_out()
         con.close()
         print_live_manifest(manifest, out)
+        if provisional is not None and not provisional["sessions"] and not check_only:
+            raise SystemExit("No session choice gives a provisional test set, dataset NOT built (see above).")
         if not manifest["data_rule"]["passed"] and not check_only:
             missing = "; ".join(f"{c}: {', '.join(r['missing'])}" for c, r in rules.items() if not r["passed"])
             raise SystemExit(f"Data rule not met, dataset NOT built. Missing: {missing}")
         if not manifest["test_rule"]["passed"] and not check_only:
             short = "; ".join(f"{c}: {r['instances']}/{min_test} from {len(r['sessions'])} session(s)"
                               for c, r in test_rule.items() if not r["passed"])
+            if provisional is not None:
+                raise SystemExit(f"Provisional test set too small, dataset NOT built ({short}).")
             raise SystemExit(f"Live test split too small for the gate, dataset NOT built ({short}). "
                              "Review test frames in the dashboard's Test review tab, or move a train block to test.")
         return manifest
 
     if out.exists():
-        if not overwrite:
-            raise SystemExit(f"{out} already exists; pick another --name or pass --overwrite")
         import shutil
 
-        from core.test_split import release_dataset
-        try:
-            release_dataset(con, out)              # refuses if it was zipped or a model was registered on it
-        except ValueError as exc:
-            raise SystemExit(f"Cannot overwrite {out.name}: {exc}")
+        assert released                                    # released before the audit (above)
         shutil.rmtree(out)
         shutil.rmtree(out.parent / f"{out.name}_live_test", ignore_errors=True)
+        shutil.rmtree(out.parent / f"{out.name}_provisional_test", ignore_errors=True)
     test_dir = out.parent / f"{out.name}_live_test"
-    for d in (out / "train", out / "val", test_dir):
+    prov_dir = out.parent / f"{out.name}_provisional_test"
+    for d in (out / "train", out / "val", test_dir) + ((prov_dir,) if provisional else ()):
         (d / "images").mkdir(parents=True, exist_ok=False)
         (d / "labels").mkdir()
     from core.partA.light_bg_aug import lighting
 
-    counts = {s: Counter() for s in ("train", "val", "test")}
+    counts = {s: Counter() for s in ("train", "val", "test", "provisional")}
     images = Counter()
 
     def write(root: Path, split: str, name: str, image, lines):
@@ -541,13 +686,26 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
         write(out / "train", "train", name, crop, [])     # empty scene: no parts, no labels
         manifest["background"].append({"file": name, "path": str(path)})
     manifest["test"] = []
-    for k in kept["test"]:
+    for k in kept["test"] + kept["ptest_human"]:          # human-verified GT only
         f = k["frame"]
         crop, lines = crop_lines(cv2.imread(f["image_path"]), json.loads(f["roi"]) if f["roi"] else None, k["labels"], names)
         name = f"test_{f['session']}_{f['frame_idx']:06d}"
         write(test_dir, "test", name, crop, lines)
         manifest["test"].append({"file": name, "frame_id": f["id"], "session": f["session"], "new": dict(k["new"])})
     manifest["live_test_dir"] = str(test_dir)
+    if provisional:                                       # held-out sessions (human + propagated) + the human test frames
+        provisional["files"] = []
+        for k in kept["ptest"] + kept["test"]:
+            f = k["frame"]
+            crop, lines = crop_lines(cv2.imread(f["image_path"]), json.loads(f["roi"]) if f["roi"] else None, k["labels"], names)
+            name = f"test_{f['session']}_{f['frame_idx']:06d}"
+            write(prov_dir, "provisional", name, crop, lines)
+            provisional["files"].append({"file": name, "frame_id": f["id"], "session": f["session"],
+                                         "new": dict(k["new"]), "propagated": dict(k.get("new_propagated", {}))})
+        provisional["dir"] = str(prov_dir)
+        provisional["frame_ids"] = [r[0] for r in con.execute(
+            f"SELECT id FROM frame WHERE source='camera' AND session IN ({','.join('?' * len(provisional['sessions']))})",
+            provisional["sessions"])]
 
     # replay: annotated frames of the original videos, never the held-out last 10%
     videos = {}
@@ -579,6 +737,7 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     used = [f["frame_id"] for f in manifest["frames"]] + [b["frame_id"] for b in manifest["background"] if "frame_id" in b] + \
            [t["frame_id"] for t in manifest["test"]]
+    used += (provisional or {}).get("frame_ids", [])     # held-out sessions stay out until released
     con.executemany("UPDATE frame SET split_locked=1 WHERE id=?", [(i,) for i in used])  # never re-split
     con.commit()
     con.close()
@@ -586,7 +745,8 @@ def build_live(db_path: Path, out: Path, classes: list[str] | None = None, *, ba
     if make_zip:
         manifest["zip"] = str(zip_dataset(out))
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
-        print(f"Wrote {manifest['zip']} (the live test frames in {test_dir.name}/ are not in the zip)")
+        extra = f" and {prov_dir.name}/" if provisional else ""
+        print(f"Wrote {manifest['zip']} (the test frames in {test_dir.name}/{extra} are not in the zip)")
     return manifest
 
 
@@ -630,10 +790,36 @@ def print_live_manifest(m: dict, out: Path) -> None:
     for c, r in m["data_rule"]["per_class"].items():
         print(f"  {c:16s} {'PASS' if r['passed'] else 'FAIL'}  {r['instances']} instances from {len(r['sessions'])} session(s)"
               + (f"  -> missing: {'; '.join(r['missing'])}" if r["missing"] else ""))
+    pv = m.get("provisional_test")
+    if pv is not None:
+        print("\nPROVISIONAL TEST (whole sessions held out, never trained on; GT = human + propagated labels):")
+        for k, why in pv.get("tried", {}).items():
+            print(f"  no valid choice with {k} session(s): " + "; ".join(f"{n}x {r}" for r, n in why.items()))
+        if not pv.get("sessions"):
+            print("  no session choice works; candidates (clean instances per session):")
+            for sess, c in pv.get("candidates", {}).items():
+                print(f"    {sess}: {c}")
+        else:
+            print(f"  held-out sessions ({pv.get('chosen_by')}): {', '.join(pv['sessions'])}"
+                  + (f"   (next options: {pv['alternatives']})" if pv.get("alternatives") else ""))
+            print(f"  {'class':16s} {'test total':>10s} {'human':>6s} {'propag':>7s}  per session")
+            for c, r in pv.get("per_class", {}).items():
+                print(f"  {c:16s} {r['instances']:10d} {r['human']:6d} {r['propagated']:7d}  "
+                      + ", ".join(f"{sess}: {n}" for sess, n in r["sessions"].items())
+                      + ("" if r["passed"] else f"   LOW (< {pv['min_instances']})"))
+            print(f"  provisional test frames: {pv.get('frames', 0)} from held-out sessions + the human test frames; "
+                  f"{pv.get('human_frames', 0)} held-out frames are fully human-answered (also in the human-verified test)")
+            print("  train data rule without these sessions: " + ", ".join(
+                f"{c} {'PASS' if r['passed'] else 'FAIL'} ({len(r['sessions'])} sessions)" for c, r in pv["train_rule"].items()))
     if m.get("test_rule"):
         t = m["test_rule"]
-        print(f"\nLive test split (human-answered clean test frames, >= {t['min_instances']} per class from >= {t['min_sessions']} sessions):")
-        for c, r in t["per_class"].items():
+        if t.get("kind") == "provisional":
+            print("\nHuman-verified test (reported by the gate, not decided on this round):")
+            for c, per in m["test_instances_clean"].items():
+                print(f"  {c:16s} {sum(per.values()):3d}  " + ", ".join(f"{sess}: {n}" for sess, n in per.items()))
+        else:
+          print(f"\nLive test split (human-answered clean test frames, >= {t['min_instances']} per class from >= {t['min_sessions']} sessions):")
+          for c, r in t["per_class"].items():
             per = m["test_instances_clean"].get(c, {})
             print(f"  {c:16s} {'OK  ' if r['passed'] else 'LOW '} {r['instances']:3d}  " + ", ".join(f"{s}: {n}" for s, n in per.items()))
     if "images" in m:

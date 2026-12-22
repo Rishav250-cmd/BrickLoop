@@ -61,7 +61,7 @@ def test_progress(con: sqlite3.Connection, cfg: dict | None = None, *, refresh: 
         propagate(con, config=cfg)
     auditor, new_classes, class_names = _auditor(con, cfg)
     per = {c: defaultdict(lambda: {"clean": 0, "pending": 0}) for c in new_classes}
-    blocked = []
+    blocked, blockers = [], {}
     for frame in _frames(con, "split='test'"):
         objects, audit = auditor.audit(frame)
         if not audit["reason"]:
@@ -70,6 +70,7 @@ def test_progress(con: sqlite3.Connection, cfg: dict | None = None, *, refresh: 
             continue
         if any(b["kind"] in ("suggestion", "detection", "proposal", "label") for b in audit["blockers"]):
             blocked.append(int(frame["id"]))
+            blockers[int(frame["id"])] = [int(b["detection_id"]) for b in audit["blockers"] if b.get("detection_id")]
         for o in objects:
             c = object_class(o, class_names)
             if c in per and o["last_correction"] != "not-a-part":
@@ -88,59 +89,126 @@ def test_progress(con: sqlite3.Connection, cfg: dict | None = None, *, refresh: 
                       "need_instances": max(0, target - clean - pending),
                       "need_sessions": max(0, min_sessions - len(reachable_sessions))}
     return {"classes": {c: dict(v) for c, v in per.items()}, "summary": summary, "blocked": blocked,
+            "blockers": blockers,
             "target": target, "min_sessions": min_sessions}
+
+
+def _session_presence(con, class_names) -> tuple[dict, dict]:
+    """Unlocked train key frames per session, and instances per class per session in train frames."""
+    from train.live_dataset import frame_objects
+
+    frames_by_session, presence = defaultdict(list), defaultdict(Counter)
+    for f in _frames(con, "COALESCE(split,'train')='train'"):
+        objs = [o for o in frame_objects(con, f["id"]) if o["last_correction"] != "not-a-part"]
+        shown = Counter(object_class(o, class_names) for o in objs)
+        frames_by_session[f["session"]].append((f, shown))
+        for c, n in shown.items():
+            if c:
+                presence[c][f["session"]] += n
+    return frames_by_session, presence
+
+
+def _crops_similarity(con, block_ids: list[int], rest_ids: list[int], cls: str, class_names) -> float | None:
+    """Median over the block's instances of the best DINOv2 similarity to the class's instances left in train."""
+    import numpy as np
+
+    from train.live_dataset import frame_objects
+
+    def vecs(ids):
+        out = []
+        for fid in ids:
+            for o in frame_objects(con, fid):
+                if object_class(o, class_names) == cls and o["vector"] is not None:
+                    v = np.frombuffer(o["vector"], np.float32, o["dimension"]).astype(np.float32)
+                    out.append(v / max(float(np.linalg.norm(v)), 1e-12))
+        return np.stack(out) if out else None
+
+    a, b = vecs(block_ids[:: max(1, len(block_ids) // 20)]), vecs(rest_ids[:: max(1, len(rest_ids) // 60)])
+    if a is None or b is None:
+        return None
+    return float(np.median((a @ b.T).max(axis=1)))
 
 
 def suggest_block(con: sqlite3.Connection, cls: str, cfg: dict | None = None, *, need: int | None = None,
                   max_frames: int | None = None, exclude_sessions=()) -> dict | None:
-    """Best contiguous block of unlocked train key frames showing `cls` to move to test: in a session that has
-    no test instances of the class yet when possible, the shortest window holding `need` instances (one per key
-    frame counted), else the window with the most. None if nothing is movable."""
-    from train.live_dataset import frame_objects
+    """What to move from train to test so `cls` gets `need` more test instances.
 
+    1. Preferred: a WHOLE session (all its unlocked train key frames) that shows the class, if every class in it
+       keeps >= live_min_instances train instances from >= live_min_sessions other sessions. Camera sessions are
+       mostly static scenes, so only a whole session gives test frames that are not near-duplicates of train.
+    2. Otherwise: the shortest contiguous block of unlocked train key frames holding `need` instances, preferring
+       sessions without test instances of the class; `duplicate_similarity` (median best DINOv2 similarity of the
+       block's crops to the same class left in train in that session) says how near-duplicate it is.
+    None if nothing is movable."""
     cfg = cfg or load_config()
     need = int(need or cfg.get("live_test_target", 20))
     max_frames = int(max_frames or cfg.get("live_test_block_max", 40))
+    min_inst, min_sess = int(cfg.get("live_min_instances", 30)), int(cfg.get("live_min_sessions", 2))
     class_names = {int(r["id"]): r["name"] for r in con.execute("SELECT id, name FROM part_class")}
     test_sessions = {r[0] for r in con.execute(
         """SELECT DISTINCT f.session FROM label l JOIN detection d ON d.id=l.detection_id JOIN frame f ON f.id=d.frame_id
            JOIN part_class c ON c.id=l.class_id WHERE f.split='test' AND c.name=? AND l.verified=1""", (cls,))}
+    frames_by_session, presence = _session_presence(con, class_names)
+    new_classes = {r[0] for r in con.execute("SELECT name FROM part_class WHERE status IN ('LABELLED','LEARNING')")}
+
+    whole = []
+    for session, items in frames_by_session.items():
+        if session in exclude_sessions or presence[cls].get(session, 0) == 0 or any(f["split_locked"] for f, _ in items):
+            continue
+        blockers = []
+        for c in new_classes:
+            if presence[c].get(session, 0) == 0:
+                continue
+            rest = {s: n for s, n in presence[c].items() if s != session and n}
+            if len(rest) < min_sess or sum(rest.values()) < min_inst:
+                blockers.append(c)
+        if not blockers:
+            whole.append({"kind": "session", "session": session, "frame_ids": [int(f["id"]) for f, _ in items],
+                          "instances": presence[cls][session], "first_idx": items[0][0]["frame_idx"],
+                          "last_idx": items[-1][0]["frame_idx"], "start": items[0][0]["captured_at"],
+                          "end": items[-1][0]["captured_at"], "new_session": session not in test_sessions,
+                          "duplicate_similarity": None})
+    if whole:
+        # enough instances first, then a session new to the class's test set, then the smallest session
+        return max(whole, key=lambda b: (min(b["instances"], need), b["new_session"], -len(b["frame_ids"])))
+
     best = None
-    by_session = defaultdict(list)
-    for f in _frames(con, "COALESCE(split,'train')='train'"):
-        by_session[f["session"]].append(f)
-    for session, frames in by_session.items():
+    for session, items in frames_by_session.items():
         if session in exclude_sessions:
             continue
-        shows = [sum(object_class(o, class_names) == cls and o["last_correction"] != "not-a-part"
-                     for o in frame_objects(con, f["id"])) for f in frames]
         runs, run = [], []
-        for f, n in zip(frames, shows):                       # contiguous unlocked runs
+        for f, shown in items:                                 # contiguous unlocked runs
             if f["split_locked"]:
                 if run:
                     runs.append(run)
                 run = []
             else:
-                run.append((f, n))
+                run.append((f, shown.get(cls, 0)))
         if run:
             runs.append(run)
         for run in runs:
             for i in range(len(run)):
+                if run[i][1] == 0:
+                    continue
                 total = 0
                 for j in range(i, min(len(run), i + max_frames)):
                     total += run[j][1]
-                    if run[i][1] == 0 or run[j][1] == 0:
+                    if run[j][1] == 0:
                         continue                               # blocks start and end on a frame showing the class
                     score = (min(total, need), session not in test_sessions, -(j - i))
                     if best is None or score > best["score"]:
-                        best = {"score": score, "session": session, "frame_ids": [int(x[0]["id"]) for x in run[i:j + 1]],
-                                "instances": total, "first_idx": run[i][0]["frame_idx"], "last_idx": run[j][0]["frame_idx"],
+                        best = {"score": score, "kind": "block", "session": session,
+                                "frame_ids": [int(x[0]["id"]) for x in run[i:j + 1]], "instances": total,
+                                "first_idx": run[i][0]["frame_idx"], "last_idx": run[j][0]["frame_idx"],
                                 "start": run[i][0]["captured_at"], "end": run[j][0]["captured_at"],
                                 "new_session": session not in test_sessions}
                     if total >= need:
                         break
     if best:
         best.pop("score")
+        ids = set(best["frame_ids"])
+        rest = [int(f["id"]) for f, _ in frames_by_session[best["session"]] if int(f["id"]) not in ids]
+        best["duplicate_similarity"] = _crops_similarity(con, best["frame_ids"], rest, cls, class_names)
     return best
 
 
@@ -191,7 +259,8 @@ def release_dataset(con: sqlite3.Connection, dataset_dir: Path) -> int:
         if Path(reg.get("dataset_manifest", "")).resolve() == manifest_path.resolve():
             raise ValueError(f"a registered model was trained on {dataset_dir.name}: its frames stay locked")
     ids = [f["frame_id"] for f in manifest.get("frames", [])] + [t["frame_id"] for t in manifest.get("test", [])] + \
-          [b["frame_id"] for b in manifest.get("background", []) if "frame_id" in b]
+          [b["frame_id"] for b in manifest.get("background", []) if "frame_id" in b] + \
+          list((manifest.get("provisional_test") or {}).get("frame_ids", []))
     con.executemany("UPDATE frame SET split_locked=0 WHERE id=? AND split_locked=1", [(i,) for i in ids])
     con.commit()
     manifest["released"] = True

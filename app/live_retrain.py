@@ -97,7 +97,8 @@ def render_classes_live(connection, config: dict) -> None:
     st.markdown("".join(html), unsafe_allow_html=True)
     p = m.get("propagation") or {}
     st.caption(f"Data rule per new class: ≥ {need_n} train instances in clean frames (human-verified + propagated "
-               f"along the track) from ≥ {need_s} sessions. The gate's test split uses human-verified frames only. "
+               f"along the track) from ≥ {need_s} sessions. The gate's test split uses human-verified frames only "
+               "(a --provisional-test build holds out whole sessions with human + propagated labels instead). "
                + (f"Propagation: {p.get('sources', 0)} human answers → {p.get('labels', 0)} labels, "
                   f"{p.get('background', 0)} background." if p else ""))
     blockers = (manifest or {}).get("blocking_labelled_frames") or {}
@@ -124,7 +125,7 @@ def render_classes_live(connection, config: dict) -> None:
                 cur = config.get("current_model", config["weights"])
                 st.markdown(f"Upload to the top level of **My Drive**:\n- `data/retrain/{built}.zip`\n- `{cur}` "
                             f"(as `{Path(cur).name}`, the notebook's `BASE`)\n\nThen run "
-                            f"`notebooks/retrain_live_colab.ipynb` with `ARCHIVE = '{built}.zip'` and download "
+                            f"`notebooks/retrain_colab.ipynb` with `ARCHIVE = '{built}.zip'` and download "
                             "`v5a.pt` and `v5b.pt` into `data/weights/`.")
     with c2:
         st.markdown("**Import trained models**")
@@ -156,7 +157,7 @@ def render_classes_live(connection, config: dict) -> None:
 
 
 def render_models_live(connection, config: dict) -> None:
-    from train.gate_live import rollback
+    from train.gate_live import approve, rollback
 
     rows = connection.execute("SELECT id, weights_path, metrics_json, gate_result, deployed_at FROM model_version "
                               "ORDER BY id DESC").fetchall()
@@ -166,7 +167,7 @@ def render_models_live(connection, config: dict) -> None:
             m = json.loads(row["metrics_json"] or "{}")
         except ValueError:
             continue
-        if (m.get("decision") or {}).get("test") == "live+heldout":
+        if (m.get("decision") or {}).get("test") in ("live+heldout", "provisional+heldout"):
             live_rows.append((row, m))
     st.subheader("Live retrains")
     st.caption(f"Camera model now: **{config.get('current_model', config['weights'])}**")
@@ -175,15 +176,20 @@ def render_models_live(connection, config: dict) -> None:
         status = "PASS (deployed)" if row["deployed_at"] else ("PASS" if d["passed"] else "FAIL")
         if "rolled back" in (row["gate_result"] or ""):
             status = "PASS, rolled back"
+        if d.get("provisional"):
+            status = "PROVISIONAL " + status + ("" if row["deployed_at"] or not d["passed"] else ", awaiting approval")
         with st.expander(f"{Path(row['weights_path']).name}: {status}, stability {d['stability_count']}/"
                          f"{d['stability_required']}, new {', '.join(d['new_classes'])}", expanded=not d["passed"]):
             table = []
-            for test in ("live", "heldout"):
+            tests = ("provisional", "live", "heldout") if d.get("provisional") else ("live", "heldout")
+            for test in tests:
                 for nm in m["candidate"][test]["_names"]:
                     c, b = m["candidate"][test].get(nm), m["baseline"][test].get(nm)
                     if not c and not b:
                         continue
-                    table.append({"test": test, "class": nm, "new": nm in d["new_classes"],
+                    label = {"provisional": "provisional (decides)", "live": "human-verified"}.get(test, test) \
+                        if d.get("provisional") else test
+                    table.append({"test": label, "class": nm, "new": nm in d["new_classes"],
                                   "cand P": c and round(c["precision"], 3), "cand R": c and round(c["recall"], 3),
                                   "base P": b and round(b["precision"], 3), "base R": b and round(b["recall"], 3),
                                   "GT": c["gt"] if c else None})
@@ -195,6 +201,17 @@ def render_models_live(connection, config: dict) -> None:
                 st.dataframe(per, hide_index=True, width="stretch")
             if d["reasons"]:
                 st.write("\n".join(f"• {r}" for r in d["reasons"]))
+            if d.get("provisional"):
+                hv = d.get("human_verified") or {}
+                st.caption("Decided on the PROVISIONAL test (whole held-out sessions, human + propagated labels). "
+                           f"Human-verified test alone: {'pass' if hv.get('passed') else 'not passing'}"
+                           + (f" ({'; '.join(hv.get('reasons', [])[:4])})" if hv.get("reasons") else ""))
+                if d["passed"] and not row["deployed_at"] and not m.get("approved"):
+                    if st.button(f"Approve and deploy {Path(row['weights_path']).name}", key=f"approve_{row['id']}"):
+                        weights = approve(connection, row["id"], ROOT / "config.yaml", ROOT / "data/live",
+                                          config.get("current_model", config["weights"]))
+                        st.success(f"Deployed {Path(weights).name}: {', '.join(d['new_classes'])} → AUTO. "
+                                   "The camera reloads the model between frames.")
     if not live_rows:
         st.caption("No live retrains gated yet.")
     if st.button("Roll back the last live deployment", key="live_rollback"):
