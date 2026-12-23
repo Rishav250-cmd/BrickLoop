@@ -3,12 +3,15 @@
 DB truth
     Every GT object of a live test file is looked up in the DB (manifest file -> frame, mask IoU >= 0.5 with the
     frame's objects). Its origin is 'human' (verified label), 'propagated', 'model' (a confident AUTO detection
-    that the clean-frame rule exported as a label, i.e. the base model's own guess) or 'background'. A human /
+    that the clean-frame rule exported as a label, i.e. the base model's own guess), 'confirmed' /
+    'propagated-confirmed' (a human label, or one propagated from it, that only confirmed a model detection's class:
+    "Confirm all" on v4's guess; core/live_testset.confirmed_model_guess) or 'background'. A human /
     propagated answer given after the export replaces the class in the file.
 
 Label conflicts
     A GT object of an OLD class whose origin is 'model' (nobody confirmed it) on which the candidate predicts a
-    NEW class: e.g. v4 exported "beam_1x5_yellow" on the pen that v5 calls yellow_pen. Until a human answers it
+    NEW class, also when a human only confirmed the model's class: e.g. v4's "beam_1x5_yellow" on the pen
+    (confirmed once, propagated to 149 key frames) that v5 calls yellow_pen. Until a human answers it
     (dashboard Test review -> Label conflicts) it is left out of every score, for both classes and both models.
 
 Old-class reference (classify)
@@ -31,7 +34,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from core.live_testset import confirmed_model_guess, propagation_root
 from train.gate import _iou, _poly_mask
+
+ANSWERED = ("human", "propagated", "confirmed", "propagated-confirmed")
+WEAK = ("model", "unmatched", "confirmed", "propagated-confirmed")    # the base model's guess, nobody decided
 
 CORRECTED_SIMILARITY = 0.8
 GROUPS = ("kept", "corrected", "suppressed", "unexplained")
@@ -116,9 +123,12 @@ class LiveTruth:
                 background = (r["last_correction"] == "not-a-part" or bool(r["prop_background"]) or did in bg_ids
                               or self.auditor.cluster_status.get(did) == "ignored")
                 if r["label_class"] is not None:
-                    cls, origin, poly = self.class_names.get(int(r["label_class"])), "human", _polygon(r)
+                    cls, poly = self.class_names.get(int(r["label_class"])), _polygon(r)
+                    origin = "confirmed" if confirmed_model_guess(self.con, did) else "human"
                 elif r["prop_class"] is not None:
-                    cls, origin, poly = self.class_names.get(int(r["prop_class"])), "propagated", _polygon(r, True)
+                    cls, poly = self.class_names.get(int(r["prop_class"])), _polygon(r, True)
+                    root = propagation_root(self.con, did)
+                    origin = "propagated-confirmed" if confirmed_model_guess(self.con, root) else "propagated"
                 elif background:
                     cls, origin, poly = None, "background", _polygon(r)
                 elif r["class_id"] is None:
@@ -148,7 +158,7 @@ def apply_truth(raw: list[dict], names: list[str], truth: LiveTruth) -> Counter:
         for k, (cid, poly) in enumerate(item["gt"]):
             obj = truth.match(item["image"], poly, item["size"])
             origin = obj["origin"] if obj else "unmatched"
-            current = obj["class"] if obj and obj["origin"] in ("human", "propagated") else names[cid]
+            current = obj["class"] if obj and obj["origin"] in ANSWERED else names[cid]
             stats[origin] += 1
             if current in names and current != names[cid]:
                 stats["changed since export"] += 1
@@ -160,13 +170,14 @@ def apply_truth(raw: list[dict], names: list[str], truth: LiveTruth) -> Counter:
 
 
 def find_conflicts(raw: list[dict], names: list[str], new_classes, table: str) -> list[dict]:
-    """GT of an old class from a model guess (origin 'model' / unmatched) where the candidate predicts a new class."""
+    """GT of an old class that is only the base model's guess (origin 'model', unmatched, or a human/propagated
+    label that merely confirmed a model detection's class) where the candidate predicts a new class."""
     new = set(new_classes)
     out = []
     for item in raw:
         for k, (cid, poly) in enumerate(item["gt"]):
             info = (item.get("gt_info") or [{}] * len(item["gt"]))[k]
-            if names[cid] in new or info.get("origin") not in ("model", "unmatched"):
+            if names[cid] in new or info.get("origin") not in WEAK:
                 continue
             best, hit = 0.0, None
             for pc, score, ppoly in item["pred"]:
@@ -241,7 +252,7 @@ class ReferenceJudge:
         for o in self.truth.objects(image):
             if _mask_iou(poly, o["poly"], size) < 0.5:
                 continue
-            if o["origin"] in ("human", "propagated") and o["class"] in self.truth.new_classes:
+            if o["origin"] in ANSWERED and o["class"] in self.truth.new_classes:
                 return "corrected", f"{o['origin']} label {o['class']}"
             if o["background"]:
                 return "suppressed", "answered Not a part / background"

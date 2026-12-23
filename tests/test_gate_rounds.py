@@ -290,3 +290,46 @@ def test_answering_a_conflict_labels_one_key_frame_and_propagates(tmp_path):
     propagated = con.execute("SELECT COUNT(*) FROM label WHERE source='propagated'").fetchone()[0]
     assert human == 2 and propagated == 4
     assert pending_label_conflicts(con, gate_dir) == []
+
+
+def test_a_confirmed_model_guess_stays_weak_until_answered_in_the_conflict_review(tmp_path):
+    import json
+    import numpy as np
+    from core.config import load_config
+    from core.corrections import confirm_detection
+    from core.db import init_db
+    from core.live_testset import (answer_label_conflict, confirmed_model_guess, pending_label_conflicts,
+                                   propagation_root)
+    from core.propagation import propagate
+    from core.prototypes import PrototypeMemory
+
+    con = init_db(tmp_path / "hitl.db")
+    cfg = {**load_config(), "prototypes_dir": str(tmp_path / "prototypes"), "db_path": str(tmp_path / "hitl.db")}
+    PrototypeMemory().save(cfg["prototypes_dir"])
+    con.execute("INSERT OR IGNORE INTO part_class(name, colour, status) VALUES ('beam_1x5_yellow', 'yellow', 'AUTO')")
+    beam = con.execute("SELECT id FROM part_class WHERE name='beam_1x5_yellow'").fetchone()[0]
+    vec = np.random.default_rng(4).normal(size=384).astype(np.float32)
+    vec /= np.linalg.norm(vec)
+    dets = []
+    for i in range(4):
+        fid = con.execute("""INSERT INTO frame(video, frame_idx, image_path, source, session, captured_at, split)
+                             VALUES ('camera-s1', ?, 'x.jpg', 'camera', 's1', ?, 'ptest')""",
+                          (i * 10, f"2026-12-22T12:00:{i:02d}.000")).lastrowid
+        did = con.execute("""INSERT INTO detection(frame_id, track_id, class_id, confidence, bbox, polygon, source)
+                             VALUES (?, 1, ?, 0.9, '[100, 100, 140, 140]', NULL, 'model')""", (fid, beam)).lastrowid
+        con.execute("INSERT INTO detection_embedding(detection_id, dimension, vector) VALUES (?, 384, ?)",
+                    (did, vec.tobytes()))
+        dets.append(did)
+    con.commit()
+    confirm_detection(con, dets[2], beam, config=cfg)          # "Confirm all" on v4's guess
+    propagate(con, config=cfg)
+    assert confirmed_model_guess(con, dets[2])
+    assert all(propagation_root(con, d) == dets[2] for d in dets if d != dets[2])
+    gate_dir = tmp_path / "gate"
+    (gate_dir / "label_conflicts").mkdir(parents=True)
+    (gate_dir / "label_conflicts" / "model_8.json").write_text(json.dumps({"model_version": 8, "groups": [
+        {"session": "s1", "label": "beam_1x5_yellow", "candidate": "yellow_pen", "detection_ids": dets, "sheet": None}]}))
+    assert pending_label_conflicts(con, gate_dir)[0]["detection_ids"] == dets      # labelled, but still open
+    assert answer_label_conflict(con, dets, "beam_1x5_yellow", config=cfg) == 1  # answered at the root label
+    assert not confirmed_model_guess(con, dets[2])                                 # now a real decision
+    assert pending_label_conflicts(con, gate_dir) == []

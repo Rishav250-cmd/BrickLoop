@@ -269,19 +269,35 @@ def release_dataset(con: sqlite3.Connection, dataset_dir: Path) -> int:
 
 
 # ---------------------------------------------------------------- label conflicts (gate)
+CONFLICT_EVENT = "label_conflict_answer"
+
+
+def propagation_root(con: sqlite3.Connection, detection_id: int) -> int:
+    """The detection whose human label a propagated label came from (itself if it has none)."""
+    row = con.execute("""SELECT h.detection_id FROM label p JOIN label h ON h.id=p.propagated_from
+                         WHERE p.detection_id=? AND p.source='propagated' ORDER BY p.id DESC LIMIT 1""",
+                      (int(detection_id),)).fetchone()
+    return int(row[0]) if row else int(detection_id)
+
+
+def reviewed(con: sqlite3.Connection, detection_id: int) -> bool:
+    """A real human decision on this object: a relabel / Not a part correction, or a label-conflict answer."""
+    did = int(detection_id)
+    return bool(con.execute("SELECT 1 FROM correction WHERE detection_id=? AND undone=0 AND kind IN ('relabel','not-a-part')",
+                            (did,)).fetchone()
+                or con.execute("SELECT 1 FROM events WHERE detection_id=? AND action=?", (did, CONFLICT_EVENT)).fetchone())
+
+
+def confirmed_model_guess(con: sqlite3.Connection, detection_id: int) -> bool:
+    """A human label that only confirmed the model's own class (e.g. "Confirm all" on a v4 detection), never
+    corrected or answered as a label conflict: as weak as the model's guess for the gate."""
+    row = con.execute("SELECT source FROM detection WHERE id=?", (int(detection_id),)).fetchone()
+    return bool(row) and row[0] == "model" and not reviewed(con, detection_id)
+
+
 def _answered(con: sqlite3.Connection, detection_ids) -> set[int]:
-    """Detections that have a human / propagated label or a (propagated) "Not a part" answer."""
-    ids = [int(i) for i in detection_ids]
-    if not ids:
-        return set()
-    marks = ",".join("?" * len(ids))
-    rows = con.execute(f"""SELECT d.id FROM detection d WHERE d.id IN ({marks}) AND (
-            EXISTS(SELECT 1 FROM label l WHERE l.detection_id=d.id AND (l.verified=1 OR l.source='propagated'))
-            OR EXISTS(SELECT 1 FROM correction k WHERE k.detection_id=d.id AND k.undone=0 AND k.kind='not-a-part')
-            OR EXISTS(SELECT 1 FROM propagated_background b WHERE b.detection_id=d.id) OR d.deleted=1)""", ids)
-    return {int(r[0]) for r in rows}
-
-
+    """Detections whose object (itself or its propagation root) got a real decision since (see reviewed())."""
+    return {int(d) for d in detection_ids if reviewed(con, d) or reviewed(con, propagation_root(con, d))}
 def pending_label_conflicts(con: sqlite3.Connection, gate_dir: str | Path | None = None) -> list[dict]:
     """Label conflicts of the latest gate run of every model (data/gate/label_conflicts/model_<id>.json: an
     old-class label that the base model exported, where the candidate predicts a new class), merged per object
@@ -325,6 +341,7 @@ def answer_label_conflict(con: sqlite3.Connection, detection_ids, class_name: st
     propagated labels, so each of them is answered directly. Returns the number of detections answered."""
     from core import live
     from core.corrections import confirm_detection
+    from core.events import log_event
     from core.propagation import propagate
 
     config = config or load_config()
@@ -337,7 +354,18 @@ def answer_label_conflict(con: sqlite3.Connection, detection_ids, class_name: st
     pending = [r for r in rows if int(r["id"]) not in done]
     if not pending:
         return 0
-    rep = next((r for r in pending if r["split"] == "ptest"), pending[0])
+    # answer the object where its label came from: the human label most members were propagated from, else
+    # one provisional-test key frame (propagation carries it along the track)
+    roots = Counter(propagation_root(con, r["id"]) for r in pending)
+    root = next((d for d, _ in roots.most_common() if d != 0), None)
+    by_id = {int(r["id"]): r for r in pending}
+    if root is not None and root not in by_id:
+        extra = con.execute("""SELECT d.id, d.class_id, d.source, f.split, f.session FROM detection d
+                               JOIN frame f ON f.id=d.frame_id WHERE d.id=?""", (root,)).fetchone()
+        if extra is not None and extra["session"] in {r["session"] for r in pending}:
+            by_id[root] = extra
+    rep = by_id.get(root) if root is not None and roots[root] > 1 else None
+    rep = rep or next((r for r in pending if r["split"] == "ptest"), pending[0])
     targets = [rep] + [r for r in pending if r["split"] == "test" and r["id"] != rep["id"]]
     class_id = live.class_id_for(con, class_name) if class_name else None
     for r in targets:
@@ -351,5 +379,6 @@ def answer_label_conflict(con: sqlite3.Connection, detection_ids, class_name: st
             confirm_detection(con, did, class_id, config=config)
         else:
             live.relabel(con, did, class_id=class_id, config=config)
+        log_event(con, CONFLICT_EVENT, detection_id=did, class_id=class_id, n_items=1)
     propagate(con, sorted({r["session"] for r in rows if r["session"]}), config)
     return len(targets)
