@@ -54,3 +54,48 @@ def test_worker_runs_on_image_folder(tmp_path):
     assert status["model_name"] == weights.stem and status["fps"] > 0
     assert len(list((out / "raw").glob("*/*.jpg"))) == 3              # --record 10 -> frames 0, 10, 20
     assert not list(latest.glob(".*.tmp")) and not (out / "stop.flag").exists()
+
+
+@pytest.mark.skipif(not FRAMES.exists(), reason="needs data/annotations/ezyZip-2")
+def test_threaded_pipeline_streams_mjpeg_while_running(tmp_path):
+    """Threaded pipeline (cameras / dashboard): raw frames are streamed at once, YOLO runs in its own thread,
+    and /stream serves JPEG parts while the worker runs."""
+    import time
+    import urllib.request
+
+    weights = resolve_model_path(None, load_config())
+    if not weights.exists():
+        pytest.skip(f"needs {weights}")
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    for path in sorted(FRAMES.glob("*.jpg"))[:10]:
+        (frames / path.name).symlink_to(path)
+    out = tmp_path / "live"
+    proc = subprocess.Popen([sys.executable, "-m", "core.camera_worker", "--source", str(frames), "--loop",
+                             "--pipeline", "threaded", "--port", "0", "--analysis", "off", "--max-fps", "20",
+                             "--max-frames", "150", "--out", str(out)],
+                            cwd=PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    status_path = out / "latest/status.json"
+    url, parts = None, 0
+    try:
+        deadline = time.time() + 120
+        while time.time() < deadline and url is None:
+            try:
+                url = json.loads(status_path.read_text()).get("stream_url")
+            except (OSError, ValueError):
+                time.sleep(0.1)
+        assert url and url.startswith("http://127.0.0.1:")
+        with urllib.request.urlopen(url + "/stream", timeout=10) as response:
+            buffer = b""
+            while buffer.count(b"\xff\xd8") < 5:
+                buffer += response.read1(65536)
+        parts = buffer.count(b"Content-Type: image/jpeg")
+    finally:
+        output = proc.communicate(timeout=300)[0]
+    assert proc.returncode == 0, output
+    assert parts >= 4
+    status = json.loads(status_path.read_text())
+    assert status["pipeline"] == "threaded" and status["running"] is False
+    assert status["frame_count"] == 150 and status["detect_count"] > 0
+    assert "analysis" not in status
+    assert cv2.imread(str(out / "latest/frame.jpg")) is not None          # file fallback still written

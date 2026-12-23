@@ -86,7 +86,8 @@ python train/build_dataset.py --source live --check                     # report
 python train/build_dataset.py --source live --name live_gear1 --zip     # -> data/retrain/live_gear1(.zip, _live_test/)
 #   Colab: notebooks/retrain_colab.ipynb (BASE = current_model, seeds 0/1 -> v5a.pt, v5b.pt)
 python scripts/register_model.py --weights data/weights/v5a.pt --dataset data/retrain/live_gear1 --parent current
-python train/gate.py --test live+heldout --model data/weights/v5a.pt    # then v5b; PASS -> current_model + reload.flag
+python train/gate.py --model data/weights/v5a.pt --baseline data/weights/v4.pt   # then v5b; new classes by name -> live gate
+python -m core.camera_worker --source 0 --weights data/weights/v5b.pt  # PREVIEW a candidate, nothing deployed
 
 pytest -q
 ```
@@ -118,10 +119,25 @@ pytest -q
 - Provisional test (`build_dataset.py --source live --provisional-test`, used for round live_gear1/v5): whole sessions
   -> frame.split='ptest' (propagation writes there too), `<name>_provisional_test/` = human + propagated GT; the gate
   decides on it, stores "PROVISIONAL pass", and deploys only with `gate.py --approve` (or Models-tab Approve).
+- Gate: new classes = candidate names minus baseline names (never ids); stability key = sorted new classes +
+  '@' + dataset name (train/gate.py stability_key_for), so earlier rounds never count. The old 8-class heldout path
+  only serves the blue-pin round. v5a/v5b were once auto-deployed by that path and revoked (gate_live.revoke_deploy).
+  Old classes on live frames have no labels in the live test sets: train/gate_review.py old_class_reference compares the
+  candidate with the baseline's own detections (conf >= 0.7, unlabelled objects) on the test frames and on camera sessions
+  not in the dataset (gate_live.unseen_live_rows); losses are kept / corrected / suppressed / unexplained, only
+  unexplained count. Label conflicts (old-class test label exported from a model guess, candidate says a new class) are
+  excluded from scores until answered in Test review (core/live_testset.answer_label_conflict); the gate reads test
+  labels' current class from the DB (gate_review.LiveTruth). gate_live.run(gate_dir=...) -> tests never write data/gate.
 - Live test split: >= live_test_target (20) human test instances per new class from >= 2 sessions, else the live
   build refuses. Dashboard "Test review" tab (app/test_review.py) + core/live_testset.py (progress, whole-session or
   time-block moves to test, split_locked=2 manual / 1 export, release_dataset). Sessions are static scenes: blocks
   inside a session are near-duplicates of its train frames; prefer whole sessions or a new recording.
+- Live camera pipeline (core/camera_worker.py run_threaded, the dashboard always uses it): capture / YOLO / render
+  threads + MJPEG server (core/live_stream.py) in the worker; key-frame analysis in a spawned process
+  (core/analysis_process.py, LatestQueue of 1 from core/live_pipeline.py). Files/folders without --pipeline threaded
+  (tests) use the old sequential loop. Live-only novelty settings come from camera_worker.live_novelty_config
+  (strict DINOv2 AND HSV ignore/background rules, containment exception, 3 sightings in 4 s, fates per proposal);
+  replay and train/live_dataset.py keep the old rules (live_suppress_similarity 0.85, ignore 0.80).
 - Live key frames (~1/s) are near-duplicates: labelling one cluster verifies every sighting (e.g. 98 labels
   for 2 pins in 49 key frames), so n_verified / retrain triggers rise much faster than in replay.
 - `core/infer.py` `_persist`: if a frame already has detections (e.g. from another model in a copied

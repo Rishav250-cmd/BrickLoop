@@ -20,7 +20,7 @@ from app import live_camera, live_retrain, test_review
 from core.actions import defer_cluster, ignore_cluster, label_cluster
 from core.corrections import (confirm_detection, correct_detection, fix_similar, mark_missed,
                               similar_detections, undo_last_correction)
-from core.colors import COLORS, DEFAULT_COLOR
+from core.colors import color_for
 from core.config import load_config
 from core.db import init_db
 from core.prototypes import PrototypeMemory
@@ -115,7 +115,7 @@ def _render_frame(image_path: str, detections, suggestions: dict[int, dict], cla
         if not class_name and detection["embedding_idx"] is not None and detection["embedding_idx"] < 10000:
             class_name = class_names.get(int(detection["embedding_idx"]), "unknown")
         class_name = class_name or "novel proposal"
-        color = COLORS.get(class_name, DEFAULT_COLOR)
+        color = color_for(class_name)
         label = (f"? {class_name} {suggestion['similarity']:.2f}" if suggestion else
                  f"{class_name} {detection['confidence']:.2f}")
         counts[class_name] = counts.get(class_name, 0) + 1
@@ -250,7 +250,7 @@ def _render_live(connection, config, video, model_version, model_name, memory, t
             st.markdown("**Current frame**")
             if counts:
                 for class_name, count in sorted(counts.items()):
-                    st.markdown(f"<span style='color:rgb{COLORS.get(class_name, DEFAULT_COLOR)}'>■</span> "
+                    st.markdown(f"<span style='color:rgb{color_for(class_name)}'>■</span> "
                                 f"{class_name}: {count}", unsafe_allow_html=True)
             else:
                 st.caption("No detections")
@@ -451,11 +451,18 @@ def _render_models(connection):
         except json.JSONDecodeError: metrics={}
         decision=metrics.get("decision",{})
         candidate=metrics.get("candidate",{})
-        new_class=candidate.get("long_friction_pin_3L") or {}
+        new_classes=decision.get("new_classes") or ([decision["new_class"]] if decision.get("new_class") in candidate else [])
+        table=candidate.get(decision.get("decided_on") or ("provisional" if decision.get("provisional") else "live")) \
+            if "live" in candidate else candidate          # live gate: per-table metrics; heldout gate: flat
+        def _min(key):
+            values=[(table or {}).get(c,{}) or {} for c in new_classes]
+            values=[v.get(key) for v in values if v.get(key) is not None]
+            return round(min(values),3) if values else None
         display.append({"Version":metrics.get("registration",{}).get("version",metrics.get("version",Path(row["weights_path"]).stem)),
                         "Weights":Path(row["weights_path"]).name,"Gate":row["gate_result"] or "not evaluated",
+                        "New classes":", ".join(new_classes) or "—",
                         "Stability":f"{decision.get('stability_count','—')}/{decision.get('stability_required','—')}",
-                        "New class P":new_class.get("precision"),"New class R":new_class.get("recall"),
+                        "New class min P":_min("precision"),"New class min R":_min("recall"),
                         "Deployed":row["deployed_at"] or "—"})
     st.subheader("Model gate history")
     if display:
@@ -495,26 +502,35 @@ def main():
         model_version = -1
     else:
         model_version = int(model_row["id"])
+    # Lazy tabs: only the selected tab runs (the Classes / Test review checks take tens of seconds and the
+    # live camera tab reruns while the worker writes key frames).
     live_tab, inbox_tab, review_tab, classes_tab, models_tab, camera_tab, test_tab = st.tabs(
-        ["Live", "New parts", "Review", "Classes", "Models", "Live camera", "Test review"])
-    with live_tab:
-        if model_version >= 0:
-            _render_live(connection, config, video, model_version, model_name, memory, threshold)
-    with inbox_tab:
-        _render_inbox(connection, config, video)
-    with review_tab:
-        _render_review(connection, config, video, model_version, model_name, memory)
-    with classes_tab:
-        _render_classes(connection)
-        live_retrain.render_classes_live(connection, config)
-    with models_tab:
-        live_retrain.render_models_live(connection, config)
-        _render_models(connection)
-    with camera_tab:
-        live_camera.render(connection, config)
-    with test_tab:
-        test_review.render(connection, config)
-
+        ["Live", "New parts", "Review", "Classes", "Models", "Live camera", "Test review"],
+        key="main_tabs", on_change="rerun")
+    if live_tab.open:
+        with live_tab:
+            if model_version >= 0:
+                _render_live(connection, config, video, model_version, model_name, memory, threshold)
+    if inbox_tab.open:
+        with inbox_tab:
+            _render_inbox(connection, config, video)
+    if review_tab.open:
+        with review_tab:
+            _render_review(connection, config, video, model_version, model_name, memory)
+    if classes_tab.open:
+        with classes_tab:
+            _render_classes(connection)
+            live_retrain.render_classes_live(connection, config)
+    if models_tab.open:
+        with models_tab:
+            live_retrain.render_models_live(connection, config)
+            _render_models(connection)
+    if camera_tab.open:
+        with camera_tab:
+            live_camera.render(connection, config)
+    if test_tab.open:
+        with test_tab:
+            test_review.render(connection, config)
 
 if __name__ == "__main__":
     main()

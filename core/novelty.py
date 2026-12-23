@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import os
 from pathlib import Path
 
@@ -26,6 +27,46 @@ def box_iou(box_a, box_b) -> float:
     return intersection / max(area_a + area_b - intersection, 1e-12)
 
 
+def split_similarity(matrix: np.ndarray, feature) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Similarities of a 512-d novelty feature (0.7 DINOv2 + 0.3 HSV histogram, see _combined_feature) to each
+    row of `matrix`, per part: (dino, hsv, combined). Rows without a colour part (old 384-d entries, zero-padded)
+    get hsv = 1.0, i.e. only the DINOv2 part is checked for them."""
+    matrix = np.asarray(matrix, dtype=np.float32).reshape(-1, 512)
+    feature = np.asarray(feature, dtype=np.float32).reshape(-1)
+    if feature.size == 384:
+        feature = np.pad(feature, (0, 128))
+
+    def unit(x):
+        return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-12)
+    rows_d, rows_h = matrix[:, :384], matrix[:, 384:]
+    dino = unit(rows_d) @ unit(feature[:384])
+    has_colour = np.linalg.norm(rows_h, axis=1) > 1e-6
+    if np.linalg.norm(feature[384:]) > 1e-6:
+        hsv = np.where(has_colour, unit(rows_h) @ unit(feature[384:]), 1.0)
+    else:
+        hsv = np.ones(len(matrix), dtype=np.float32)
+    combined = unit(matrix) @ unit(feature)
+    return dino.astype(np.float32), hsv.astype(np.float32), combined.astype(np.float32)
+
+
+def grey_share(features) -> np.ndarray:
+    """Share of the colour histogram (H 16 x S 8 bins, see _combined_feature) with saturation < 25 % per row.
+    Hue is noise on grey / white / black surfaces, so the HSV similarity of two such objects says nothing."""
+    hist = np.abs(np.asarray(features, dtype=np.float32).reshape(-1, 512)[:, 384:]).reshape(-1, 16, 8)
+    return hist[:, :, :2].sum(axis=(1, 2)) / np.maximum(hist.sum(axis=(1, 2)), 1e-12)
+
+
+def colour_match(dino: np.ndarray, hsv: np.ndarray, feature, matrix, min_dino: float, min_hsv: float,
+                 grey_min_dino: float = 0.85, grey: float = 0.8) -> np.ndarray:
+    """Live "same object" test per row of `matrix`: DINOv2 >= min_dino AND colour histogram >= min_hsv; for two
+    achromatic objects (both >= `grey` of their pixels unsaturated) the colour test is skipped and DINOv2 must
+    reach max(min_dino, grey_min_dino) instead. Measured on the webcam: the same white ceiling light / grey wall
+    item scored DINOv2 0.89-0.96 but HSV 0.07-0.67 between frames; real new parts score <= 0.59 DINOv2."""
+    ok = (dino >= float(min_dino)) & (hsv >= float(min_hsv))
+    both_grey = (grey_share(feature)[0] >= grey) & (grey_share(matrix) >= grey)
+    return ok | (both_grey & (dino >= max(float(min_dino), float(grey_min_dino))))
+
+
 class NoveltyDetector:
     """Propose unknown objects, compare embeddings, and maintain novel clusters."""
 
@@ -42,6 +83,12 @@ class NoveltyDetector:
         self.state_path = Path(state_dir or self.config["cache_dir"]) / video / "novel_clusters.json"
         self.proposal_dir = self.state_path.parent / "proposals" / Path(inference.weights_path).stem
         self._fastsam = None
+        self.last_timings: dict[str, float] = {}     # ms per stage of the last process_frame (camera --profile)
+        # live camera ("fates"): what happened to every proposal of the last frame, for the debug view and
+        # "Why not detected?"; dicts {bbox, source, stage, kept, detail}
+        self.last_fates: list[dict] = []
+        self.max_proposal_area_fn = None              # live: lambda image_shape -> px (work-area relative)
+        self._last_state_save = 0.0
         self.state = {"next_track_id": 1, "previous": [], "clusters": []}
         if persist and self.state_path.exists():
             self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -95,7 +142,46 @@ class NoveltyDetector:
         else:
             coherence = 0.0
         cluster["mean_pairwise_similarity"] = coherence
+        window = self.config.get("surface_window_s")
+        if window:   # live camera: >= surface_sightings key frames within any window of surface_window_s seconds
+            times = sorted({t for t, _ in cluster.get("sightings", [])})
+            need = int(self.config.get("surface_sightings", 3))
+            dense = any(times[i + need - 1] - times[i] <= float(window) for i in range(len(times) - need + 1))
+            return "asked" if dense and coherence >= float(self.config.get("surface_coherence", 0.7)) else "pending"
         return "asked" if enough_members and enough_frames and coherence >= 0.75 else "pending"
+
+    def _recent_cluster_at(self, proposal: dict, clusters: list[dict], now: float) -> dict | None:
+        """Live: track ids change when an object moves or is re-segmented; a proposal overlapping (IoU >= 0.3)
+        a sighting of a cluster from the last surface_window_s seconds, with a similar look (>= 0.6), joins it."""
+        window = float(self.config.get("surface_window_s", 4))
+        best, best_score = None, 0.0
+        for cluster in clusters:
+            recent = [box for t, box in cluster.get("sightings", []) if now - window <= t < now]
+            if not recent:
+                continue
+            overlap = max(box_iou(proposal["bbox"], box) for box in recent)
+            similarity = float(np.dot(np.asarray(cluster["mean_embedding"], dtype=np.float32), proposal["cluster_embedding"]))
+            if overlap >= 0.3 and similarity >= 0.6 and overlap + similarity > best_score:
+                best, best_score = cluster, overlap + similarity
+        return best
+
+    @staticmethod
+    def _filter_reason(proposal: dict, known: list[dict], image_shape, kept: list[dict]) -> str:
+        """Why filter_proposals removed a proposal (same tests, in the same order)."""
+        height, width = image_shape[:2]
+        x1, y1, x2, y2 = map(float, proposal["bbox"])
+        if x2 <= x1 or y2 <= y1:
+            return "empty box"
+        polygon = proposal.get("polygon")
+        area = float(cv2.contourArea(np.asarray(polygon, dtype=np.float32))) if polygon is not None and len(polygon) >= 3 else (x2 - x1) * (y2 - y1)
+        if area < 150:
+            return "size"
+        if x1 <= 1 or y1 <= 1 or x2 >= width - 1 or y2 >= height - 1:
+            return "frame border"
+        if any(box_iou(proposal["bbox"], d["bbox"]) > 0.5 for d in known
+               if d.get("class_id") is not None and float(d.get("confidence", 0.0)) >= 0.5):
+            return "known part (overlap)"
+        return "duplicate"
 
     @staticmethod
     def filter_proposals(proposals: list[dict], known: list[dict], image_shape,
@@ -156,6 +242,69 @@ class NoveltyDetector:
                 match["status"] = "asked" if "asked" in (match.get("status"), cluster.get("status")) else "pending"
         return merged
 
+    def _commit(self) -> None:
+        """Commit now, or once per frame when config defer_commits is set (live camera: one short write)."""
+        if not self.config.get("defer_commits"):
+            self.inference.connection.commit()
+
+    def _fate(self, proposal: dict, stage: str, kept: bool = False, **detail) -> None:
+        self.last_fates.append({"bbox": [round(float(v), 1) for v in proposal["bbox"]],
+                                "source": proposal.get("source", "?"), "stage": stage, "kept": kept,
+                                "detail": {k: (round(float(v), 3) if isinstance(v, (float, np.floating)) else v)
+                                           for k, v in detail.items()}})
+
+    def _ignored_match(self, feature) -> tuple[bool, dict]:
+        """"Not a part" memory. Legacy: combined similarity >= 0.80. Live (config ignore_min_dino): the DINOv2
+        part AND the HSV colour-histogram part of the best match must both be similar."""
+        ignored = getattr(self.prototypes, "ignored", None)
+        if ignored is None or not len(ignored):
+            return False, {}
+        min_dino = self.config.get("ignore_min_dino")
+        if min_dino is None:
+            hit = self.prototypes.is_ignored(feature, thr=0.80)
+            return hit, {"similarity": split_similarity(np.asarray(ignored), feature)[2].max(initial=0.0)}
+        dino, hsv, combined = split_similarity(np.asarray(ignored), feature)
+        ok = colour_match(dino, hsv, feature, np.asarray(ignored), float(min_dino),
+                          float(self.config.get("ignore_min_hsv", 0.8)),
+                          grey_min_dino=float(self.config.get("grey_min_dino", 0.85)))
+        best = int(np.argmax(np.where(ok, combined, -1.0))) if ok.any() else int(np.argmax(dino))
+        return bool(ok.any()), {"dino": float(dino[best]), "hsv": float(hsv[best])}
+
+    def _containment_override(self, proposal: dict, known: list[dict], image_shape) -> dict | None:
+        """Live: a proposal inside a model detection is still sent on to suggest/novelty when that detection
+        looks unlike its own class (prototype similarity < containment_min_class_sim) or more like a
+        user-taught (LABELLED/LEARNING) class, e.g. the yellow pen that v4 calls beam_1x5_yellow."""
+        if not self.config.get("containment_check"):
+            return None
+        holder = self._containing_detection(proposal, known, image_shape, float(self.config["known_conf"]))
+        if holder is None or holder.get("embedding") is None:
+            return None
+        vector = np.asarray(holder["embedding"], dtype=np.float32)
+        own = self.prototypes.class_similarity(vector, holder["class_id"]) \
+            if hasattr(self.prototypes, "class_similarity") else None
+        best_class, best_sim = self.prototypes.query(vector, k=5)
+        taught = self._taught_classes()
+        detail = {"model_class_id": holder["class_id"], "model_conf": float(holder.get("confidence", 0)),
+                  "own_class_sim": own, "best_class_id": best_class, "best_sim": float(best_sim)}
+        if own is not None and own < float(self.config.get("containment_min_class_sim", 0.75)):
+            return {**detail, "why": "model detection unlike its class"}
+        if best_class in taught and best_class != holder["class_id"] and best_sim > (own or 0.0) \
+                and best_sim >= float(self.config["suggest_threshold"]):
+            return {**detail, "why": "looks more like a taught class"}
+        return None
+
+    def _taught_classes(self) -> set:
+        rows = self.inference.connection.execute(
+            "SELECT id FROM part_class WHERE status IN ('LABELLED','LEARNING')").fetchall()
+        return {int(r[0]) for r in rows}
+
+    @staticmethod
+    def _containing_detection(proposal: dict, known: list[dict], image_shape, confidence: float) -> dict | None:
+        for detection in known:
+            if NoveltyDetector._known_containment(proposal, [detection], image_shape, confidence):
+                return detection
+        return None
+
     def _proposal_cache_path(self, frame_idx: int) -> Path:
         return self.proposal_dir / f"{frame_idx}.npz"
 
@@ -194,14 +343,25 @@ class NoveltyDetector:
 
     @staticmethod
     def _combined_feature(image: np.ndarray, proposal: dict, dino: np.ndarray) -> np.ndarray:
+        # colour histogram over the object's own region only (the whole-frame HSV conversion per proposal
+        # cost ~4 ms each); identical result: the mask is zero outside that region
         h, w = image.shape[:2]
-        mask = np.zeros((h, w), np.uint8)
         polygon = proposal.get("polygon")
         if polygon is not None and len(polygon) >= 3:
-            cv2.fillPoly(mask, [np.asarray(polygon, dtype=np.int32)], 255)
+            pts = np.asarray(polygon, dtype=np.int32).reshape(-1, 2)
+            x1, y1 = max(0, int(pts[:, 0].min())), max(0, int(pts[:, 1].min()))
+            x2, y2 = min(w, int(pts[:, 0].max()) + 1), min(h, int(pts[:, 1].max()) + 1)
         else:
-            x1,y1,x2,y2=map(int,proposal["bbox"]); mask[max(0,y1):min(h,y2),max(0,x1):min(w,x2)]=255
-        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+            x1, y1, x2, y2 = map(int, proposal["bbox"])
+            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+        if x2 <= x1 or y2 <= y1:
+            x1, y1, x2, y2 = 0, 0, w, h
+        mask = np.zeros((y2 - y1, x2 - x1), np.uint8)
+        if polygon is not None and len(polygon) >= 3:
+            cv2.fillPoly(mask, [pts - np.array([x1, y1], dtype=np.int32)], 255)
+        else:
+            mask[:] = 255
+        hsv = cv2.cvtColor(np.ascontiguousarray(image[y1:y2, x1:x2]), cv2.COLOR_RGB2HSV)
         hist = cv2.calcHist([hsv], [0, 1], mask, [16, 8], [0, 180, 0, 256]).reshape(-1).astype(np.float32)
         hist /= max(float(hist.sum()), 1e-12)
         hist = hist / max(float(np.linalg.norm(hist)), 1e-12)
@@ -269,14 +429,21 @@ class NoveltyDetector:
 
     def _fastsam_proposals(self, frame: dict, image_shape) -> list[dict]:
         if self._fastsam is None:
+            t = time.perf_counter()
             from ultralytics import FastSAM
             self._fastsam = FastSAM("FastSAM-s.pt")
+            self.last_timings["fastsam load"] = 1000 * (time.perf_counter() - t)
+        t = time.perf_counter()
         result = self._fastsam(frame["image_path"], device=self.inference.device, retina_masks=True,
                                imgsz=1024, conf=0.4, iou=0.9, verbose=False)[0]
+        self.last_timings["fastsam"] = 1000 * (time.perf_counter() - t)
         proposals = []
         if result.masks is None or result.masks.xy is None:
             return proposals
         frame_area = int(image_shape[0]) * int(image_shape[1])
+        max_area = self.max_proposal_area_fn(image_shape) if self.max_proposal_area_fn else frame_area * 0.05
+        min_aspect = float(self.config.get("proposal_min_aspect", 1.1))
+        max_aspect = float(self.config.get("proposal_max_aspect", 4.0))
         for polygon in result.masks.xy:
             proposal = self._polygon_proposal(polygon)
             if proposal is None:
@@ -286,16 +453,22 @@ class NoveltyDetector:
             aspect = max(x2 - x1, y2 - y1) / max(min(x2 - x1, y2 - y1), 1)
             polygon_area = abs(float(cv2.contourArea(np.asarray(proposal["polygon"], dtype=np.float32))))
             solidity = polygon_area / max(area, 1)
-            if (150 <= area <= frame_area * 0.05
-                    and float(self.config.get("proposal_min_aspect", 1.1)) <= aspect <= float(self.config.get("proposal_max_aspect", 4.0))
-                    and 0.35 <= solidity <= 0.95):
+            proposal["source"] = "fastsam"
+            if not 150 <= area <= max_area:
+                self._fate(proposal, "size", area=area, min=150, max=max_area)
+            elif not min_aspect <= aspect <= max_aspect:
+                self._fate(proposal, "aspect", aspect=aspect, min=min_aspect)
+            elif not 0.35 <= solidity <= 0.95:
+                self._fate(proposal, "solidity", solidity=solidity)
+            else:
                 proposals.append(proposal)
         return proposals
 
     def _propose(self, frame: dict, image: np.ndarray) -> list[dict]:
         path = self._proposal_cache_path(frame["frame_idx"])
         sources = self.config.get("proposal_sources", ["model"])
-        if path.exists():
+        use_cache = self.config.get("proposal_cache", True)
+        if use_cache and path.exists():
             try:
                 with np.load(path, allow_pickle=False) as data:
                     if (str(data["weights_path"]) == self.inference.weights_path
@@ -325,7 +498,9 @@ class NoveltyDetector:
                     by_source["model"].append({"bbox": box.tolist(), "polygon": polygon.tolist() if polygon is not None else None,
                                                "confidence": float(conf)})
         if "blobs" in by_source:
+            t = time.perf_counter()
             by_source["blobs"] = self._blob_proposals(image, getattr(self, "_known_for_proposals", []))
+            self.last_timings["blobs"] = 1000 * (time.perf_counter() - t)
         if "fastsam" in by_source:
             by_source["fastsam"] = self._fastsam_proposals(frame, image.shape)
         self.last_proposal_counts = {source: len(items) for source, items in by_source.items()}
@@ -334,9 +509,14 @@ class NoveltyDetector:
         proposals = [dict(item, source=source) for source, items in by_source.items() for item in items]
         kept = []
         for proposal in sorted(proposals, key=lambda item: item["confidence"], reverse=True):
-            if all(box_iou(proposal["bbox"], prior["bbox"]) <= 0.5 for prior in kept):
+            prior = next((prior for prior in kept if box_iou(proposal["bbox"], prior["bbox"]) > 0.5), None)
+            if prior is None:
                 kept.append(proposal)
+            else:
+                self._fate(proposal, "duplicate", of=prior.get("source"), iou=box_iou(proposal["bbox"], prior["bbox"]))
         proposals = kept
+        if not use_cache:
+            return proposals
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             path, weights_path=self.inference.weights_path, sources=",".join(sources),
@@ -386,7 +566,7 @@ class NoveltyDetector:
                 "INSERT OR REPLACE INTO detection_embedding(detection_id, dimension, vector) VALUES (?, ?, ?)",
                 (existing["id"], vector.size, vector.tobytes()),
             )
-            connection.commit()
+            self._commit()
             return int(existing["id"])
         cursor = connection.execute(
             """INSERT INTO detection(frame_id, track_id, class_id, confidence, bbox, polygon,
@@ -399,7 +579,7 @@ class NoveltyDetector:
             "INSERT OR REPLACE INTO detection_embedding(detection_id, dimension, vector) VALUES (?, ?, ?)",
             (cursor.lastrowid, vector.size, vector.tobytes()),
         )
-        connection.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def _upsert_cluster(self, cluster: dict) -> None:
@@ -426,7 +606,7 @@ class NoveltyDetector:
             row = connection.execute("SELECT status FROM novel_cluster WHERE id=?", (cluster["id"],)).fetchone()
             if row is not None and row["status"] in {"labelled", "ignored"}:
                 cluster["status"] = row["status"]
-        connection.commit()
+        self._commit()
 
     def _merge_state_clusters(self) -> None:
         if self.persist:  # answers stored meanwhile by another process (live dashboard) are final
@@ -441,6 +621,19 @@ class NoveltyDetector:
                         cluster["status"] = final[cluster["id"]]
         active = [c for c in self.state["clusters"] if c.get("status") not in {"ignored", "labelled"}]
         terminal = [c for c in self.state["clusters"] if c.get("status") in {"ignored", "labelled"}]
+        if len(active) > 1:
+            # merge_clusters only merges when some pair of (original) means is > 0.8 apart: check that with one
+            # matrix product first (called per novel proposal; the pairwise Python loop cost ~300 ms per live
+            # key frame with ~45 clusters)
+            try:
+                means = np.asarray([c["mean_embedding"] for c in active], dtype=np.float32)
+            except ValueError:            # mixed sizes (old state file): use the full merge
+                means = None
+            if means is not None and means.ndim == 2:
+                means /= np.maximum(np.linalg.norm(means, axis=1, keepdims=True), 1e-12)
+            if means is not None and means.ndim == 2 and not (np.triu(means @ means.T, k=1) > 0.8).any():
+                self.state["clusters"] = active + terminal
+                return
         merged = self.merge_clusters(active, similarity_threshold=0.8)
         if len(merged) == len(active):
             self.state["clusters"] = merged + terminal
@@ -453,12 +646,16 @@ class NoveltyDetector:
             for removed_id in removed_ids:
                 if removed_id is not None:
                     self.inference.connection.execute("DELETE FROM novel_cluster WHERE id=?", (removed_id,))
-            self.inference.connection.commit()
+            self._commit()
             for cluster in merged:
                 self._upsert_cluster(cluster)
         self.state["clusters"] = merged + terminal
 
-    def _save_state(self) -> None:
+    def _save_state(self, force: bool = False) -> None:
+        interval = float(self.config.get("state_save_interval_s", 0) or 0)
+        if interval and not force and time.time() - self._last_state_save < interval:
+            return
+        self._last_state_save = time.time()
         if self.persist:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_path.with_name(f".{self.state_path.name}.tmp")
@@ -469,6 +666,14 @@ class NoveltyDetector:
                       threshold: float | None = None) -> dict:
         """Propose and cluster novel regions from one already-inferred frame."""
         known_detections = known_detections or []
+        self.last_timings = {}
+        self.last_fates = []
+        tick = [time.perf_counter()]
+
+        def lap(name):
+            now = time.perf_counter()
+            self.last_timings[name] = self.last_timings.get(name, 0.0) + 1000 * (now - tick[0])
+            tick[0] = now
         threshold = float(self.config["novelty_threshold"] if threshold is None else threshold)
         known_count = sum(d.get("class_id") is not None
                           and float(d.get("confidence", 0.0)) >= float(self.config["known_conf"])
@@ -485,37 +690,63 @@ class NoveltyDetector:
         if reason is not None:
             self.skip_counts[reason] += 1
             self._save_state()
-            return {"proposals": [], "novel": [], "clusters": self.state["clusters"],
-                    "skip_reason": reason, "known_count": known_count}
+            return {"proposals": [], "novel": [], "clusters": self.state["clusters"], "fates": [],
+                    "skip_reason": reason, "known_count": known_count,
+                    "skip_detail": {"known_count": known_count, "median_before": float(np.median(history)) if history else None}}
         image_bgr = cv2.imread(frame["image_path"], cv2.IMREAD_COLOR)
         if image_bgr is None:
             return {"proposals": [], "novel": [], "clusters": self.state["clusters"],
                     "skip_reason": "unreadable", "known_count": known_count}
         image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        lap("read image")
         self._known_for_proposals = known_detections
         proposals = self._propose(frame, image)
+        lap("propose (fastsam + blobs + cache)")
         source_proposals = getattr(self, "last_source_proposals", {})
         self.last_proposals_before_filters = [dict(p, source=s) for s, items in source_proposals.items() for p in items]
         proposal_counts = dict(getattr(self, "last_proposal_counts", {}))
         proposal_candidates = proposals
         removed_by_containment = []
         proposals = []
+        known_conf = float(self.config["known_conf"])
         for proposal in proposal_candidates:
-            if self._known_containment(proposal, known_detections, image.shape,
-                                       float(self.config["known_conf"])):
-                removed_by_containment.append(proposal)
-            else:
-                proposals.append(proposal)
-        containment_removed = len(proposal_candidates) - len(proposals)
-        proposals = self.filter_proposals(proposals, known_detections, image.shape)
+            if self._known_containment(proposal, known_detections, image.shape, known_conf):
+                override = self._containment_override(proposal, known_detections, image.shape)
+                if override is None:
+                    holder = self._containing_detection(proposal, known_detections, image.shape, known_conf) or {}
+                    removed_by_containment.append(proposal)
+                    self._fate(proposal, "known part", class_id=holder.get("class_id"),
+                               conf=float(holder.get("confidence", 0)))
+                    continue
+                proposal["containment_override"] = override
+            proposals.append(proposal)
+        containment_removed = len(removed_by_containment)
+        # filter_proposals drops boxes overlapping confident model detections; overridden ones are exempt
+        exempt = [p for p in proposals if p.get("containment_override")]
+        checked = [p for p in proposals if not p.get("containment_override")]
+        filtered = self.filter_proposals(checked, known_detections, image.shape)
+        kept_ids = {id(p) for p in filtered}
+        for proposal in checked:
+            if id(proposal) not in kept_ids:
+                self._fate(proposal, self._filter_reason(proposal, known_detections, image.shape, filtered))
+        proposals = filtered + exempt
         dropped: dict[str, int] = {}
         if self.proposal_gate is not None:
+            before = proposals
             proposals, dropped = self.proposal_gate.geometry(proposals, image.shape)
             dropped = dict(dropped)
+            kept_ids = {id(p) for p in proposals}
+            for proposal in before:
+                if id(proposal) not in kept_ids:
+                    reason, detail = proposal.get("_gate", ("shape", {}))
+                    self._fate(proposal, "work area" if reason == "roi" else reason, **detail)
         self.last_proposals_after_filters = proposals
         boxes = [p["bbox"] for p in proposals]
         polygons = [p["polygon"] for p in proposals]
+        lap("filters (containment, geometry)")
         embeddings = self.inference.embedder.embed_crops(image, boxes, polygons)
+        lap("embed proposals (DINOv2)")
+        self.last_timings["proposals embedded"] = float(len(boxes))
         kept = []
         for proposal, vector in zip(proposals, embeddings):
             proposal["embedding"] = vector
@@ -525,6 +756,7 @@ class NoveltyDetector:
                 reason = self.proposal_gate.feature(proposal)
                 if reason:
                     dropped[reason] = dropped.get(reason, 0) + 1
+                    self._fate(proposal, reason, **proposal.get("_gate_feature", {}))
                     continue
             proposal["suggestion"] = suggest_detection(
                 self.prototypes, vector, self.inference.connection,
@@ -532,6 +764,7 @@ class NoveltyDetector:
                 color_hint=self._colour_hint(image,proposal))
             kept.append(proposal)
         proposals = kept
+        lap("features + suggest")
         track_frame = []
         novel = []
         suggestions = []
@@ -547,14 +780,22 @@ class NoveltyDetector:
                 suggestions.append({**proposal["suggestion"],"bbox":proposal["bbox"],"polygon":proposal.get("polygon"),
                                     "confidence":proposal["suggestion"]["similarity"],"detection_id":did,
                                     "source":"few-shot"})
+                self._fate(proposal, "suggestion", kept=True, class_name=proposal["suggestion"].get("class_name"),
+                           similarity=float(proposal["suggestion"]["similarity"]),
+                           **({"containment_override": proposal["containment_override"]["why"]}
+                              if proposal.get("containment_override") else {}))
                 continue
             track_id = self._assign_track(proposal, known_detections)
             proposal["track_id"] = track_id
             track_frame.append({"bbox": proposal["bbox"], "track_id": track_id})
-            is_ignored = self.prototypes.is_ignored(proposal["cluster_embedding"], thr=0.80)
+            is_ignored, ignore_detail = self._ignored_match(proposal["cluster_embedding"])
             if is_ignored:
                 dropped["ignored"] = dropped.get("ignored", 0) + 1
-            if proposal["max_similarity"] >= threshold or is_ignored:
+                self._fate(proposal, "not a part", **ignore_detail)
+                continue
+            if proposal["max_similarity"] >= threshold:
+                self._fate(proposal, "known (novelty threshold)", similarity=proposal["max_similarity"],
+                           threshold=threshold)
                 continue
             detection_id = self._persist_detection(frame["frame_idx"], proposal_idx, proposal) if self.persist else None
             proposal["detection_id"] = detection_id
@@ -562,6 +803,8 @@ class NoveltyDetector:
             cluster = next((candidate for candidate in active_clusters
                             if float(np.dot(np.asarray(candidate["mean_embedding"], dtype=np.float32),
                                             proposal["cluster_embedding"])) > 0.8), None)
+            if cluster is None and frame.get("time") is not None and self.config.get("surface_window_s"):
+                cluster = self._recent_cluster_at(proposal, active_clusters, float(frame["time"]))
             if cluster is None:
                 cluster = {"id": None, "track_ids": [], "mean_embedding": proposal["cluster_embedding"].tolist(),
                            "n_members": 0, "examples": [], "member_ids": [], "frame_indices": [],
@@ -589,6 +832,11 @@ class NoveltyDetector:
                 cluster["frame_indices"] = sorted(set(cluster["frame_indices"]) | {int(frame["frame_idx"])})
             if detection_id is not None and detection_id not in cluster["examples"] and len(cluster["examples"]) < 6:
                 cluster["examples"].append(detection_id)
+            if frame.get("time") is not None:
+                sightings = cluster.setdefault("sightings", [])
+                if not sightings or sightings[-1][0] != float(frame["time"]):
+                    sightings.append([float(frame["time"]), [round(float(v), 1) for v in proposal["bbox"]]])
+                del sightings[:-50]
             cluster["status"] = self._cluster_status(cluster)
             self._upsert_cluster(cluster)
             proposal["cluster_id"] = cluster["id"]
@@ -601,13 +849,20 @@ class NoveltyDetector:
             if final_cluster.get("id") != cluster.get("id"):
                 proposal["new_cluster"] = False
             proposal["cluster_id"] = final_cluster.get("id")
+            self._fate(proposal, "novel: surfaced" if final_cluster.get("status") == "asked" else "novel: cluster not surfaced yet",
+                       kept=True, cluster_id=final_cluster.get("id"), similarity=proposal["max_similarity"],
+                       sightings=len(final_cluster.get("sightings", [])) or len(final_cluster.get("frame_indices", [])))
+        if self.config.get("defer_commits") and self.persist:
+            self.inference.connection.commit()
+        lap("novelty: persist + clusters (DB)")
         self.state["previous"] = track_frame
         self._save_state()
+        lap("save cluster state")
         surfaced = [c for c in self.state["clusters"] if c.get("status") == "asked"]
         pending = [c for c in self.state["clusters"] if c.get("status") == "pending"]
         return {"proposals": proposals, "novel": novel, "suggestions": suggestions,
                 "clusters": self.state["clusters"],
                 "proposal_counts": proposal_counts, "containment_removed": containment_removed,
-                "removed_by_containment": removed_by_containment, "dropped": dropped,
+                "removed_by_containment": removed_by_containment, "dropped": dropped, "fates": self.last_fates,
                 "skip_reason": None, "known_count": known_count,
                 "surfaced_count": len(surfaced), "pending_count": len(pending)}

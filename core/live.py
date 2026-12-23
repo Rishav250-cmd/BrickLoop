@@ -569,7 +569,14 @@ class ProposalGate:
 
     def __init__(self, *, roi=None, background: BackgroundStore | None = None, prototypes_fn=None,
                  min_side: float = 12, max_aspect: float = 8, min_solidity: float = 0.5, border_px: float = 3,
-                 roi_fraction: float = 0.7, background_similarity: float = 0.65, long_match: float = 0.65):
+                 roi_fraction: float = 0.7, background_similarity: float = 0.65, long_match: float = 0.65,
+                 background_min_dino: float | None = None, background_min_hsv: float | None = None,
+                 grey_min_dino: float = 0.85):
+        """background_min_dino / _hsv (live): a proposal is background only when BOTH its DINOv2 part and its
+        colour histogram match one learned background object; else the combined similarity
+        (background_similarity) decides (replay / tests)."""
+        self.background_min_dino, self.background_min_hsv = background_min_dino, background_min_hsv
+        self.grey_min_dino = grey_min_dino
         self.roi = roi
         self.background = background
         self.prototypes_fn = prototypes_fn
@@ -601,24 +608,117 @@ class ProposalGate:
             x1, y1, x2, y2 = map(float, proposal["bbox"])
             if roi_px is not None and not in_roi(proposal["bbox"], roi_px, self.roi_fraction):
                 dropped["roi"] += 1
+                proposal["_gate"] = ("roi", {"inside": inside_fraction(proposal["bbox"], roi_px),
+                                             "min_inside": self.roi_fraction})
                 continue
             touches = (x1 <= area[0] + self.border_px or y1 <= area[1] + self.border_px
                        or x2 >= area[2] - self.border_px or y2 >= area[3] - self.border_px)
             short, aspect, solidity = self.shape_metrics(proposal)
             if touches or short < self.min_side or solidity < self.min_solidity:
                 dropped["shape"] += 1
+                why = "touches work-area border" if touches else ("thin" if short < self.min_side else "low solidity")
+                proposal["_gate"] = ("shape", {"why": why, "min_side": short, "solidity": solidity})
                 continue
             proposal["long"] = aspect > self.max_aspect
             kept.append(proposal)
         return kept, {k: v for k, v in dropped.items() if v}
 
     def feature(self, proposal: dict) -> str | None:
-        if self.background is not None and len(self.background) and \
-                self.background.max_similarity(proposal["cluster_embedding"]) >= self.background_similarity:
-            return "background"
+        """Reason to drop after embedding (None = keep); numbers in proposal["_gate_feature"]."""
+        if self.background is not None and len(self.background):
+            if self.background_min_dino is not None:
+                from core.novelty import colour_match, split_similarity
+
+                dino, hsv, combined = split_similarity(self.background.features, proposal["cluster_embedding"])
+                ok = colour_match(dino, hsv, proposal["cluster_embedding"], self.background.features,
+                                  self.background_min_dino, self.background_min_hsv or 0.0,
+                                  grey_min_dino=self.grey_min_dino)
+                best = int(np.argmax(np.where(ok, combined, -1.0))) if ok.any() else int(np.argmax(dino))
+                proposal["_gate_feature"] = {"dino": float(dino[best]), "hsv": float(hsv[best])}
+                if ok.any():
+                    return "background"
+            else:
+                similarity = self.background.max_similarity(proposal["cluster_embedding"])
+                proposal["_gate_feature"] = {"similarity": similarity}
+                if similarity >= self.background_similarity:
+                    return "background"
         if proposal.get("long"):
             prototypes = self.prototypes_fn() if self.prototypes_fn else None
             similarity = prototypes.query(proposal["embedding"], k=5)[1] if prototypes is not None else 0.0
             if similarity < self.long_match:
+                proposal["_gate_feature"] = {"why": "very long", "best_class_sim": similarity}
                 return "shape"
         return None
+
+
+# ---------------------------------------------------------------- "Why not detected?" (Freeze frame)
+FATE_EXPLANATION = {
+    "size": "proposal too small or too large (largest = live_max_area_frac of the work area)",
+    "aspect": "proposal aspect ratio out of range",
+    "solidity": "proposal mask too ragged (solidity)",
+    "duplicate": "duplicate of another proposal (kept the other one)",
+    "frame border": "touches the frame border",
+    "work area": "outside the work area",
+    "roi": "outside the work area",
+    "shape": "shape filter (thin / ragged / touching the work-area border / very long)",
+    "background": "matches the learned empty scene (DINOv2 AND colour; grey objects: DINOv2 >= 0.85)",
+    "known part": "inside a model detection of a known class",
+    "known part (overlap)": "overlaps a model detection of a known class",
+    "not a part": "matches an answered “Not a part” object (DINOv2 AND colour; grey objects: DINOv2 only)",
+    "known (novelty threshold)": "looks like a known class prototype (above the novelty threshold), but not enough "
+                                 "for a suggestion",
+    "suggestion": "kept: suggested as a known / taught class",
+    "novel: surfaced": "kept: new part, its cluster is surfaced (“New part found”)",
+    "novel: cluster not surfaced yet": "kept: new part, its cluster needs more sightings (3 within 4 s)",
+}
+
+
+def _box_iou(a, b) -> float:
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = iw * ih
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _covered(inner, outer) -> float:
+    """Share of `inner`'s area inside `outer`."""
+    iw = max(0.0, min(inner[2], outer[2]) - max(inner[0], outer[0]))
+    ih = max(0.0, min(inner[3], outer[3]) - max(inner[1], outer[1]))
+    return iw * ih / max((inner[2] - inner[0]) * (inner[3] - inner[1]), 1e-9)
+
+
+def explain_region(keyframe: dict, box, min_iou: float = 0.2) -> dict:
+    """Which stage of the key-frame analysis dropped (or kept) the object the user boxed.
+
+    Looks at keyframe["fates"] (every FastSAM / blob proposal with its stage) and keyframe["objects"] (model
+    detections). Returns {"verdict", "stage", "fate", "iou", "model", "others"}: the best-overlapping proposal's
+    fate, model detections on the box, and the other proposals overlapping it."""
+    box = [float(v) for v in box]
+    scored = []
+    for fate in keyframe.get("fates") or []:
+        iou = _box_iou(box, fate["bbox"])
+        inside = _covered(fate["bbox"], box)
+        if iou >= min_iou or inside >= 0.8:
+            scored.append((iou, inside, fate))
+    # a "duplicate" was dropped in favour of an overlapping proposal: that one's fate is the informative one
+    scored.sort(key=lambda item: (item[2]["stage"] == "duplicate", -item[0], -item[1]))
+    model = [o for o in keyframe.get("objects") or [] if o.get("kind") == "model"
+             and (_box_iou(box, o["bbox"]) >= 0.3 or _covered(o["bbox"], box) >= 0.8)]
+    result = {"fate": None, "stage": None, "iou": 0.0, "model": model,
+              "others": [f for _, _, f in scored[1:6]]}
+    if scored:
+        iou, _, fate = scored[0]
+        stage = fate["stage"]
+        result.update(fate=fate, stage=stage, iou=round(iou, 2),
+                      verdict=f"{stage}: {FATE_EXPLANATION.get(stage, stage)}")
+    elif keyframe.get("skip_reason"):
+        result.update(stage="skipped", verdict=f"key frame skipped ({keyframe['skip_reason']}): no proposals")
+    else:
+        result.update(stage="no proposal", verdict="no proposal: FastSAM and the colour blobs found no object here "
+                                                   "(try a plainer background or more contrast)")
+    if model:
+        names = ", ".join(f"{o.get('class_name')} {o.get('confidence', 0):.2f}"
+                          + (" (hidden: Not a part)" if o.get("suppressed") else "") for o in model)
+        result["verdict"] += f" · the model detects it as {names}"
+    return result

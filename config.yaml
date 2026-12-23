@@ -43,11 +43,29 @@ live_imgsz: 640
 live_conf: 0.5
 live_detect_every: 0      # 0 = auto: detect every N frames so the display stays >= live_target_fps
 live_target_fps: 5
-live_novelty: true        # key-frame novelty analysis in a background thread
-live_analyze_every: 1.0   # seconds between analysed key frames (sharp frames only)
+live_novelty: true        # key-frame novelty analysis (own process in the threaded camera pipeline)
+live_analyze_every: 1.0   # s: key-frame heartbeat on a static scene (sharp frames only)
+live_analyze_min_interval: 0.5  # s between key frames after a scene change / a new track (for live_settle_s s)
+live_scene_diff: 6.0      # mean abs grey difference (0-255) of the 64x36 work-area thumbnail = scene change
+live_settle_s: 3.0
+live_blur_threshold: auto # auto = median blur score of this camera + live_blur_margin (webcam 0.50-0.71, scene-dependent); or a number
+live_blur_margin: 0.03
+live_blur_ceiling: 0.9     # auto never goes above this (score 0.9 = Laplacian variance 3.3: motion blur)
+live_stream_port: 8765    # MJPEG stream on 127.0.0.1 (/stream, /status, /frame.jpg); next free port if busy
+live_jpeg_quality: 75
 live_proposal_sources: [fastsam, blobs]
 live_track_conf: 0.1      # ByteTrack sees low-confidence boxes (track ids for clustering); display uses live_conf
-live_suppress_similarity: 0.85
+live_suppress_similarity: 0.85   # dataset clean-frame rule (train/live_dataset.py); unchanged while v5 trains
+live_hide_similarity: 0.88       # worker: hide a model detection after "Not a part" if DINOv2 >= this AND colour >= live_suppress_min_hsv
+live_suppress_min_hsv: 0.70
+live_ignore_min_dino: 0.88       # "Not a part" proposal memory: DINOv2 >= this AND HSV histogram >= live_ignore_min_hsv
+live_ignore_min_hsv: 0.70        #   (measured: real new parts <= 0.59 to the memory; answered background 0.75-0.94)
+live_grey_min_dino: 0.85         # two grey/black/white objects (hue = noise): colour test skipped, DINOv2 >= this
+live_containment_min_class_sim: 0.75  # a proposal inside a model detection still counts if that detection is unlike its class
+live_max_area_frac: 0.25         # largest proposal: share of the work area (whole frame without one)
+live_surface_window_s: 4.0       # "New part found" after live_surface_sightings sightings within this window
+live_surface_sightings: 3
+live_surface_coherence: 0.7
 live_test_fraction: 0.2   # share of verified camera frames per class marked split='test'
 live_track_embed_ttl: 5.0 # re-embed a tracked model detection after this many seconds
 live_proposal_min_aspect: 1.0  # replay uses 1.1 (elongated parts); 1.0 lets round parts (gears) through
@@ -56,7 +74,9 @@ live_roi_min_inside: 0.7          # proposal centre inside the work area and >= 
 live_min_side: 12                 # px, rotated min side of a proposal mask
 live_max_aspect: 8                # longer proposals only if they match a known class prototype
 live_min_solidity: 0.5            # mask area / convex hull
-live_background_similarity: 0.65  # novelty feature similarity to the learned empty scene (measured: background 0.64-0.80, new part <= 0.48)
+live_background_similarity: 0.65  # replay/tests only: combined similarity to the learned empty scene
+live_background_min_dino: 0.60    # live: background if DINOv2 >= this AND HSV >= live_background_min_hsv to one learned object
+live_background_min_hsv: 0.70     #   (measured: background 0.57-0.89 dino / 0.6-1.0 hsv; new parts <= 0.56 dino, hsv ~0)
 live_learn_interval: 0.4          # s between key frames while learning the background (8 key frames ~ 3 s)
 # Live camera work area per source, normalised [x1, y1, x2, y2] (set in the dashboard)
 live_roi: {}

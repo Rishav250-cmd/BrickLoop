@@ -86,7 +86,8 @@ def test_gate_decides_on_provisional_table_and_waits_for_approval(tmp_path):
     assert d["passed"] and d["provisional"] and d["test"] == "provisional+heldout"
     assert not d["human_verified"]["passed"]
     report = format_report_live(cand, base, d)
-    assert "human-verified test" in report and "provisional test (incl. propagated)  <- DECIDES" in report
+    assert "human-verified live test" in report
+    assert "provisional live test (human + propagated): 10 frames  <- DECIDES the new classes" in report
     assert "GATE: PROVISIONAL PASS" in report
 
     con = init_db(tmp_path / "hitl.db")

@@ -25,11 +25,12 @@ import streamlit as st
 
 from core import live
 from core.actions import defer_cluster, ignore_cluster, label_cluster
-from core.colors import COLORS, DEFAULT_COLOR
+from core.colors import color_for
 from core.config import PROJECT_ROOT
 from core.corrections import confirm_detection, fix_similar
 
-LIVE_DIR = PROJECT_ROOT / "data/live"
+LIVE_DIR = Path(os.environ.get("BRICKLOOP_LIVE_DIR") or PROJECT_ROOT / "data/live")   # override: isolated runs
+PROFILE = os.environ.get("BRICKLOOP_PROFILE") == "1"   # worker --profile + log every view render (display fps)
 NEW_CLASS = "➕ new class…"
 KIND_COLOUR = {"model": None, "suggestion": None, "novel": (255, 255, 255)}
 
@@ -54,10 +55,28 @@ def _worker_pid() -> int | None:
     return pid
 
 
-def _start_worker(source: str, loop: bool, record: int, novelty: bool) -> None:
+def _stream_port(config) -> int:
+    """First free port from config live_stream_port (the worker also moves on if it is taken meanwhile)."""
+    from core.live_stream import port_free
+
+    base = int(config.get("live_stream_port", 8765))
+    return next((p for p in range(base, base + 10) if port_free(p)), base)
+
+
+def _start_worker(source: str, loop: bool, record: int, novelty: bool, config: dict | None = None,
+                  weights: str | None = None) -> None:
+    """Spawn the worker (never on a plain rerun: only from the Start button, and only if none is alive)."""
+    if _worker_pid() is not None:
+        return
     LIVE_DIR.mkdir(parents=True, exist_ok=True)
     (LIVE_DIR / "stop.flag").unlink(missing_ok=True)
-    command = [sys.executable, "-m", "core.camera_worker", "--source", source]
+    port = _stream_port(config or {})
+    (LIVE_DIR / "worker.port").write_text(str(port))
+    (LIVE_DIR / "latest" / "status.json").unlink(missing_ok=True)   # no stale "running" from the last session
+    command = [sys.executable, "-m", "core.camera_worker", "--source", source, "--out", str(LIVE_DIR),
+               "--pipeline", "threaded", "--port", str(port)]
+    if PROFILE:
+        command.append("--profile")
     if loop:
         command.append("--loop")
     if record:
@@ -66,9 +85,15 @@ def _start_worker(source: str, loop: bool, record: int, novelty: bool) -> None:
         command += ["--analysis", "off"]
     if not source.isdigit() and "://" not in source:
         command += ["--max-fps", "15"]  # files/folders: play at about camera speed
+    if debug_on():
+        command.append("--debug")
+    if weights:
+        command += ["--weights", weights]    # preview of a candidate: not deployed
+    if PROFILE:
+        (LIVE_DIR / "profile").mkdir(parents=True, exist_ok=True)
     log = open(LIVE_DIR / "worker.log", "w")
     process = subprocess.Popen(command, cwd=PROJECT_ROOT, stdout=log, stderr=subprocess.STDOUT,
-                               start_new_session=True)
+                               start_new_session=True, env={**os.environ, "BRICKLOOP_T0": str(time.time())})
     (LIVE_DIR / "worker.pid").write_text(str(process.pid))
 
 
@@ -83,6 +108,10 @@ def _stop_worker(pid: int) -> None:
     except OSError:
         pass
     (LIVE_DIR / "worker.pid").unlink(missing_ok=True)
+
+
+def debug_on() -> bool:
+    return bool(live.read_json(LIVE_DIR / "control.json").get("debug", False))
 
 
 def _set_debug(value: bool) -> None:
@@ -187,78 +216,177 @@ def _missed_part_models(device: str):
 
 
 # ---------------------------------------------------------------- live view
-def _render_view(pid: int | None):
+STREAM_HTML = """
+<div style="position:relative;width:100%;height:{height}px;background:#111;border-radius:6px;overflow:hidden">
+  <img id="v" crossorigin="anonymous" src="{url}/stream?w={pid}"
+       style="width:100%;height:100%;object-fit:contain;display:block"/>
+  <div id="m" style="position:absolute;top:8px;left:10px;color:#ddd;font:13px sans-serif">connecting to the camera…</div>
+</div>
+<script>
+const img = document.getElementById("v"), msg = document.getElementById("m");
+let tries = 0;
+img.onerror = () => {{                       // worker still starting (server not up yet): retry
+  msg.style.display = "block"; msg.textContent = "waiting for the camera worker…";
+  setTimeout(() => {{ img.src = "{url}/stream?w={pid}&r=" + (++tries); }}, 400);
+}};
+setInterval(() => {{ if (img.naturalWidth > 0) msg.style.display = "none"; }}, 200);
+</script>
+"""
+
+
+def _stream_url(status: dict) -> str:
+    if status.get("stream_url"):
+        return status["stream_url"]
+    try:
+        return f"http://127.0.0.1:{int((LIVE_DIR / 'worker.port').read_text())}"
+    except (OSError, ValueError):
+        return "http://127.0.0.1:8765"
+
+
+def _live_panel(connection, config):
+    """Controls + video + status in one fragment: Start / Stop / Debug re-run only this part of the page."""
+    import streamlit.components.v1 as components
+
+    pid = _worker_pid()
+    cols = st.columns([3, 1, 1, 1, 1, 1, 1])
+    source = cols[0].text_input("Source", value="0", key="camera_source",
+                                help="0 = Mac camera, a video file, an image folder, or an RTSP/HTTP URL")
+    loop = cols[1].checkbox("Loop file", value=True, key="camera_loop")
+    novelty = cols[2].checkbox("Find new parts", value=bool(config.get("live_novelty", True)), key="camera_novelty")
+    debug = cols[3].checkbox("Debug", value=False, key="camera_debug",
+                             help="draw every proposal with its fate (why kept / dropped) and hidden detections")
+    if debug != debug_on():
+        _set_debug(debug)
+    record = cols[4].number_input("Record N", min_value=0, value=0, step=5, key="camera_record",
+                                  help="0 = off; saves every Nth raw frame to data/live/raw/<session>/")
+    current = Path(str(config.get("current_model") or config["weights"])).name
+    options = [f"deployed ({current})"] + sorted(p.name for p in (PROJECT_ROOT / "data/weights").glob("*.pt") if p.name != current)
+    model_choice = st.selectbox("Model", options, key="camera_model", disabled=pid is not None,
+                                help="Another model runs as a PREVIEW (camera_worker --weights) for a visual check: "
+                                     "nothing is deployed, current_model is not changed")
+    weights = None if model_choice.startswith("deployed") else f"data/weights/{model_choice}"
+    if cols[5].button("Start", disabled=pid is not None, type="primary", width="stretch"):
+        st.session_state["camera_started_at"] = time.time()
+        _start_worker(source.strip(), loop, int(record), novelty, config, weights)
+        pid = _worker_pid()
+    if cols[6].button("Stop", disabled=pid is None, width="stretch"):
+        _stop_worker(pid)
+        pid = None
+        st.session_state["camera_page_running"] = False
+    if pid is None:
+        st.session_state["camera_page_running"] = False
+    mode = st.radio("Video", ["Stream", "File fallback"], horizontal=True, key="camera_video_mode",
+                    label_visibility="collapsed",
+                    help="Stream = MJPEG from the worker (smooth). File fallback = frame.jpg re-read ~4x per second.")
+    left, right = st.columns([4, 1])
+    status = live.read_json(LIVE_DIR / "latest" / "status.json")
+    with left:
+        if pid is not None and mode == "Stream":
+            components.html(STREAM_HTML.format(url=_stream_url(status), pid=pid, height=560), height=570)
+        elif pid is not None:
+            st.fragment(run_every=0.25)(_file_view)(pid)
+        else:
+            frame = LIVE_DIR / "latest" / "frame.jpg"
+            if frame.exists():
+                st.caption("last frame")
+                st.image(str(frame), width="stretch")
+    with right:
+        st.fragment(run_every=1.5 if pid is not None else None)(_status_view)(pid)
+
+
+def _file_view(pid: int | None):
+    """Fallback display: frame.jpg (the worker writes it ~4x per second)."""
+    t_render = time.time()
+    frame = LIVE_DIR / "latest" / "frame.jpg"
+    if not frame.exists():
+        st.caption("waiting for the first frame…")
+        return
+    try:
+        data = frame.read_bytes()
+        st.image(data, width="stretch")
+        if PROFILE:
+            shown = live.read_json(LIVE_DIR / "latest" / "detections.json").get("frame")
+            with open(LIVE_DIR / "profile" / "display.jsonl", "a") as log_file:
+                log_file.write(json.dumps({"t": t_render, "render_ms": round(1000 * (time.time() - t_render), 1),
+                                           "frame": shown, "kb": round(len(data) / 1024, 1)}) + "\n")
+    except Exception:  # noqa: BLE001 - replaced mid-read; next tick shows it
+        pass
+
+
+def _status_view(pid: int | None):
+    """Status panel, refreshed every 1.5 s. Triggers ONE full page rerun when the worker becomes running (so the
+    banner / Freeze frame appear) and when a new cluster is surfaced (banner with its form)."""
     status = live.read_json(LIVE_DIR / "latest" / "status.json")
     age = time.time() - float(status.get("time", 0))
     running = bool(status.get("running")) and age <= 3
     analysis = status.get("analysis") or {}
-    # a newly surfaced cluster: re-run the whole page so the banner (with its form) appears
+    if running and analysis.get("state") == "ready" and not st.session_state.get("camera_page_running"):
+        st.session_state["camera_page_running"] = True
+        st.rerun(scope="app")
     surfaced = tuple(sorted(analysis.get("surfaced_clusters") or []))
     if running and surfaced and not set(surfaced) <= set(st.session_state.get("camera_seen_surfaced", ())):
         st.session_state["camera_seen_surfaced"] = tuple(sorted(set(surfaced) | set(st.session_state.get("camera_seen_surfaced", ()))))
         st.rerun(scope="app")
-    frame = LIVE_DIR / "latest" / "frame.jpg"
-    left, right = st.columns([4, 1])
-    with right:
-        if running:
-            st.success("running")
-            st.metric("FPS", f"{status.get('fps', 0):.1f}")
-            st.caption(f"model **{status.get('model_name')}** on {status.get('device')} · imgsz {status.get('imgsz')} · "
-                       f"conf {status.get('conf')} · detect every {status.get('detect_every')}")
-            if analysis:
-                blur = analysis.get("blur")
-                sharp = blur is not None and blur <= analysis.get("blur_threshold", 1)
-                st.caption(f"key frames **{analysis.get('analyses', 0)}** · {analysis.get('last_ms', 0):.0f} ms · "
-                           f"blur {blur if blur is not None else '—'} {'(sharp)' if sharp else '(blurred: skipped)'}")
-                st.caption(f"new-part clusters: {len(analysis.get('surfaced_clusters') or [])} surfaced, "
-                           f"{analysis.get('pending_clusters', 0)} pending · hidden {status.get('hidden', 0)}")
-                background = analysis.get("background") or {}
-                if background.get("learning_remaining"):
-                    st.info(f"Learning background… {background['learning_remaining']} key frames left")
-                else:
-                    st.caption(f"background: {background.get('features', 0)} objects learned, "
-                               f"{background.get('suppressed_detections', 0)} model detections suppressed")
-                last = analysis.get("dropped_last") or {}
-                total = analysis.get("dropped_total") or {}
-                if last or total:
-                    labels = [("roi", "work area"), ("background", "background"), ("shape", "shape"),
-                              ("known part", "known part"), ("ignored", "answered not a part")]
-                    fmt = lambda d: " · ".join(f"{label} {d.get(k, 0)}" for k, label in labels)
-                    st.caption(f"proposals dropped, last key frame: {fmt(last)}")
-                    st.caption(f"total: {fmt(total)}")
-                if status.get("work_area"):
-                    st.caption(f"work area {status['work_area']} · {status.get('outside_roi', 0)} detections outside (grey)")
-                if analysis.get("last_error"):
-                    st.error(analysis["last_error"])
+    if not running:
+        if status.get("error") and not status.get("running"):
+            st.error(status["error"])
+        elif pid is not None:
+            waited = time.time() - float(st.session_state.get("camera_started_at", time.time()))
+            st.info(f"starting the camera… {waited:.0f} s")
         else:
             st.warning("camera not running")
-            if status.get("error"):
-                st.error(status["error"])
-            elif pid is not None:
-                st.caption("worker starting (loading models)…")
-        counts = (status.get("counts") or {}) if running else {}
-        if counts:
-            st.markdown("**Parts in view**")
-            for name, n in sorted(counts.items(), key=lambda kv: -kv[1]):
-                st.markdown(f"<span style='color:rgb{COLORS.get(name, DEFAULT_COLOR)}'>■</span> {name}: **{n}**",
-                            unsafe_allow_html=True)
-            st.caption(f"total {sum(counts.values())}")
-    with left:
-        if frame.exists() and (running or pid is not None):
-            try:
-                st.image(frame.read_bytes(), width="stretch")
-            except Exception:  # noqa: BLE001 - replaced mid-read; next tick shows it
-                pass
-        elif frame.exists():
-            st.caption("last frame")
-            st.image(str(frame), width="stretch")
-    log = LIVE_DIR / "worker.log"
-    if not running and log.exists() and log.stat().st_size:
-        with st.expander("worker log"):
-            st.code(log.read_text()[-3000:])
+        log = LIVE_DIR / "worker.log"
+        if pid is None and log.exists() and log.stat().st_size:
+            with st.expander("worker log"):
+                st.code(log.read_text()[-3000:])
+        return
+    state = status.get("state", "running")
+    if status.get("preview"):
+        st.warning(f"PREVIEW of {status.get('model_name')}: not deployed")
+    if state == "running":
+        st.success(f"running · {status.get('fps', 0):.0f} fps")
+    else:
+        st.info(status.get("error") or f"{state}…")
+    st.caption(f"camera {status.get('capture_fps', 0):.0f} fps · model {status.get('detect_fps', 0):.0f} fps "
+               f"({status.get('detect_ms', 0):.0f} ms) · stream clients {status.get('stream_clients', '—')}")
+    st.caption(f"model **{status.get('model_name')}** on {status.get('device')} · imgsz {status.get('imgsz')} · "
+               f"conf {status.get('conf')}")
+    if analysis:
+        a_state = analysis.get("state", "ready")
+        if a_state in ("starting", "loading"):
+            st.info("loading analysis… (FastSAM, DINOv2, prototypes)")
+        elif a_state == "error":
+            st.error(f"analysis: {analysis.get('error')}")
+        blur, threshold = analysis.get("blur"), analysis.get("blur_threshold")
+        sharp = blur is not None and threshold is not None and blur <= threshold
+        st.caption(f"key frames **{analysis.get('analyses', 0)}** · {analysis.get('last_ms', 0):.0f} ms · "
+                   f"blur {blur if blur is not None else '—'} / {threshold}"
+                   + (" auto" if analysis.get("blur_auto") else "") + (" (sharp)" if sharp else " (blurred: skipped)")
+                   + f" · skipped {analysis.get('skipped_blur', 0)} · replaced {analysis.get('queue_dropped', 0)}")
+        st.caption(f"new-part clusters: {len(analysis.get('surfaced_clusters') or [])} surfaced, "
+                   f"{analysis.get('pending_clusters', 0)} pending · hidden {status.get('hidden', 0)}")
+        background = analysis.get("background") or {}
+        if background.get("learning_remaining"):
+            st.info(f"Learning background… {background['learning_remaining']} key frames left")
+        else:
+            st.caption(f"background: {background.get('features', 0)} objects learned, "
+                       f"{background.get('suppressed_detections', 0)} model detections suppressed")
+        last = analysis.get("dropped_last") or {}
+        if last:
+            st.caption("proposals dropped, last key frame: " + " · ".join(f"{k} {v}" for k, v in sorted(last.items())))
+        if analysis.get("last_error"):
+            st.error(analysis["last_error"])
+    if status.get("work_area"):
+        st.caption(f"work area {status['work_area']} · {status.get('outside_roi', 0)} detections outside (grey)")
+    counts = status.get("counts") or {}
+    if counts:
+        st.markdown("**Parts in view**")
+        for name, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+            st.markdown(f"<span style='color:rgb{color_for(name)}'>■</span> {name}: **{n}**",
+                        unsafe_allow_html=True)
+        st.caption(f"total {sum(counts.values())}")
 
 
-# ---------------------------------------------------------------- new part banner
 def _render_banner(connection, config, video: str):
     clusters = _session_clusters(connection, config, video)
     if not clusters:
@@ -318,7 +446,7 @@ def _numbered_image(frozen: dict, objects: list[dict]):
         return None
     scale = max(0.6, image.shape[1] / 1400)
     for n, obj in enumerate(objects, 1):
-        rgb = (255, 255, 255) if obj["kind"] == "novel" else COLORS.get(obj.get("class_name"), DEFAULT_COLOR)
+        rgb = (255, 255, 255) if obj["kind"] == "novel" else color_for(obj.get("class_name"))
         bgr = tuple(int(c) for c in rgb[::-1])
         if obj.get("polygon"):
             pts = np.asarray(obj["polygon"], dtype=np.int32).reshape(-1, 1, 2)
@@ -417,6 +545,9 @@ def _render_frozen(connection, config, frozen: dict, debug: bool):
         except ValueError as error:
             st.error(str(error))
 
+    with st.expander("Why not detected?"):
+        _render_why(frozen)
+
     with st.expander("Mark missed part"):
         width, height = int(frozen.get("width", 1280)), int(frozen.get("height", 720))
         a, b = st.columns(2)
@@ -438,6 +569,39 @@ def _render_frozen(connection, config, frozen: dict, debug: bool):
                 _after_action(connection, "Missed part saved" + (" with FastSAM mask" if result["polygon"] else " (box only)"))
             except ValueError as error:
                 st.error(str(error))
+
+
+def _render_why(frozen: dict) -> None:
+    """Draw a box around the part the camera missed; shows the stage of the key-frame analysis that dropped it."""
+    if "fates" not in frozen:
+        st.info("This key frame was analysed before proposal fates were recorded: freeze a newer one.")
+        return
+    width, height = int(frozen.get("width", 1280)), int(frozen.get("height", 720))
+    a, b = st.columns(2)
+    x1, x2 = a.slider("x range", 0, width, (width // 3, width // 2), key="camera_why_x")
+    y1, y2 = b.slider("y range", 0, height, (height // 3, height // 2), key="camera_why_y")
+    answer = live.explain_region(frozen, [x1, y1, x2, y2])
+    preview = cv2.imread(frozen["image_path"])
+    if preview is not None:
+        for other in answer["others"]:
+            ox1, oy1, ox2, oy2 = (int(v) for v in other["bbox"])
+            cv2.rectangle(preview, (ox1, oy1), (ox2, oy2), (160, 160, 160), 1)
+        if answer["fate"]:
+            fx1, fy1, fx2, fy2 = (int(v) for v in answer["fate"]["bbox"])
+            colour = (0, 200, 0) if answer["fate"]["kept"] else (0, 140, 255)
+            cv2.rectangle(preview, (fx1, fy1), (fx2, fy2), colour, 3)
+        cv2.rectangle(preview, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        st.image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB), width="stretch",
+                 caption="red = your box · orange = best matching proposal (dropped) / green (kept) · grey = other proposals")
+    (st.success if answer["fate"] and answer["fate"]["kept"] else st.warning)(answer["verdict"])
+    if answer["fate"]:
+        fate = answer["fate"]
+        detail = " · ".join(f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}" for k, v in fate["detail"].items())
+        st.caption(f"proposal from {fate['source']} · IoU with your box {answer['iou']:.2f}" + (f" · {detail}" if detail else ""))
+    for other in answer["others"]:
+        st.caption(f"also overlapping: {other['source']} → {other['stage']}")
+    st.caption(f"key frame blur {frozen.get('blur_score', 0):.3f} (threshold {frozen.get('blur_threshold') or '—'}) · "
+               f"chosen because: {frozen.get('reason') or '—'} · {len(frozen.get('fates') or [])} proposals in total")
 
 
 # ---------------------------------------------------------------- tab
@@ -467,7 +631,13 @@ def _render_work_area(connection, config, source: str, pid: int | None, status: 
                 cv2.rectangle(preview, (px[0], px[1]), (px[2], px[3]), (0, 255, 255), 2)
             cv2.rectangle(preview, (x1, y1), (x2, y2), (0, 0, 255), 3)
             st.image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB), width="stretch",
-                     caption="red = new work area" + (", yellow = saved" if roi else ""))
+                     caption="red = draft (not used until saved)" + (", yellow = saved work area" if roi else ""))
+            draft = [x1 / width, y1 / height, x2 / width, y2 / height]
+            if roi is None:
+                st.warning(f"No work area saved for source `{key}`: the camera uses the whole frame. "
+                           "The red box is only a draft — press **Save work area**.")
+            elif any(abs(a - b) > 0.005 for a, b in zip(draft, roi)):
+                st.info("The red draft differs from the saved work area (yellow): press **Save work area** to use it.")
             c1, c2, c3 = st.columns(3)
             if c1.button("Save work area", key="roi_save", type="primary"):
                 try:
@@ -548,8 +718,9 @@ def _pending_image(frame: dict, blockers: list[dict], width: int = 560):
 def _render_pending(connection, config, worker_running: bool) -> None:
     """Pending answers: key frames the clean-frame rule rejects, with the reason and one-click answers."""
     st.subheader("Pending answers")
-    show = st.toggle("Show frames that need an answer before they can be trained on", value=not worker_running,
-                     key="pending_show", help="Off while the camera runs: the list is recomputed whenever answers change")
+    show = st.toggle("Show frames that need an answer before they can be trained on", value=False,
+                     key="pending_show", help="Off by default: checking every key frame against the clean-frame rule "
+                                              "takes up to a minute, and the page (and Start) waits for it")
     if not show:
         return
     with st.spinner("Checking key frames against the clean-frame rule…"):
@@ -611,34 +782,17 @@ def _render_pending(connection, config, worker_running: bool) -> None:
 
 def render(connection, config):
     st.caption("The deployed model (config current_model) on a live camera, a video file, an image folder or a phone "
-               "stream URL, in a separate worker process. Every ~1 s a sharp key frame is analysed for unknown "
-               "parts; answers update the prototype memory and the worker picks them up on the next key frame.")
+               "stream URL, in a separate worker process. The video is an MJPEG stream from the worker; key frames "
+               "(~2 per second after a change) are analysed for unknown parts in their own process; answers update "
+               "the prototype memory and the worker picks them up on the next key frame.")
+    st.fragment(_live_panel)(connection, config)
     pid = _worker_pid()
-    cols = st.columns([3, 1, 1, 1, 1, 1, 1])
-    source = cols[0].text_input("Source", value="0", key="camera_source",
-                                help="0 = Mac camera, a video file, an image folder, or an RTSP/HTTP URL")
-    loop = cols[1].checkbox("Loop file", value=True, key="camera_loop")
-    novelty = cols[2].checkbox("Find new parts", value=bool(config.get("live_novelty", True)), key="camera_novelty")
-    debug = cols[3].checkbox("Debug", value=False, key="camera_debug", help="show hidden (suppressed) detections greyed")
-    if debug != live.read_json(LIVE_DIR / "control.json").get("debug", False):
-        _set_debug(debug)
-    record = cols[4].number_input("Record N", min_value=0, value=0, step=5, key="camera_record",
-                                  help="0 = off; saves every Nth raw frame to data/live/raw/<session>/")
-    if cols[5].button("Start", disabled=pid is not None, type="primary", width="stretch"):
-        _start_worker(source.strip(), loop, int(record), novelty)
-        time.sleep(0.3)
-        st.rerun()
-    if cols[6].button("Stop", disabled=pid is None, width="stretch"):
-        _stop_worker(pid)
-        st.rerun()
-
-    _render_work_area(connection, config, source.strip(), pid, live.read_json(LIVE_DIR / "latest" / "status.json"))
+    source = str(st.session_state.get("camera_source", "0")).strip()
+    _render_work_area(connection, config, source, pid, live.read_json(LIVE_DIR / "latest" / "status.json"))
 
     message = st.session_state.pop("camera_message", None)
     if message:
         st.success(message)
-
-    st.fragment(run_every=0.25 if pid is not None else None)(_render_view)(pid)
 
     status = live.read_json(LIVE_DIR / "latest" / "status.json")
     video = (status.get("analysis") or {}).get("video")
@@ -655,7 +809,7 @@ def render(connection, config):
             st.session_state.pop("camera_similar", None)
         frozen = st.session_state.get("camera_frozen")
         if frozen and frozen.get("video") == video:
-            _render_frozen(connection, config, frozen, debug)
+            _render_frozen(connection, config, frozen, debug_on())
     elif status:
         b.caption("Start with “Find new parts” on to get key-frame analysis, the banner and Freeze frame.")
 

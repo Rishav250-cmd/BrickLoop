@@ -44,8 +44,12 @@ class Inference:
     def __init__(self, weights: str | Path = "best", config: dict | None = None,
                  db_path: str | Path | None = None, cache_dir: str | Path | None = None,
                  embedder_mode: str | None = None):
+        import time
+
+        t = time.perf_counter()
         from ultralytics import YOLO
 
+        self.load_times = {"import ultralytics": time.perf_counter() - t}   # seconds, for camera_worker --profile
         self.config = config or load_config()
         if str(weights) in {"best", "m0"}:
             weights = self.config["weights" if str(weights) == "best" else "m0_weights"]
@@ -53,17 +57,23 @@ class Inference:
             weights = Path(__file__).resolve().parents[1] / weights
         self.weights_path = str(weights)
         self.device = self.config["device"]
+        t = time.perf_counter()
         self.model = YOLO(self.weights_path)
+        self.load_times["YOLO load"] = time.perf_counter() - t
         self.names = self.model.names
         print(f"Loaded model task={self.model.task}, names={self.names}")
+        t = time.perf_counter()
         self.embedder = Embedder(
             mode=embedder_mode or self.config.get("embedder", "dinov2"),
             device=self.device,
             yolo_model=self.model,
         )
+        self.load_times["DINOv2 load"] = time.perf_counter() - t
         print(f"Embedding backend: {self.embedder.mode}")
         self.cache_dir = Path(cache_dir or self.config["cache_dir"])
+        t = time.perf_counter()
         self.connection = init_db(db_path)
+        self.load_times["DB setup (init_db)"] = time.perf_counter() - t
         self.class_row_ids = {
             row["name"]: row["id"]
             for row in self.connection.execute("SELECT id, name FROM part_class")
