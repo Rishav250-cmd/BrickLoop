@@ -25,8 +25,9 @@ def _available_device(requested: str) -> str:
     return "cpu"
 
 
-def load_config(path: str | Path = CONFIG_PATH) -> dict[str, Any]:
-    """Read YAML config, resolving project-relative path values to absolute paths."""
+def load_config(path: str | Path = CONFIG_PATH, resolve_device: bool = True) -> dict[str, Any]:
+    """Read YAML config, resolving project-relative path values to absolute paths. resolve_device=False keeps
+    device "auto" (resolving it imports torch, ~0.6 s; the camera worker does that off the first-frame path)."""
     config_path = Path(path).expanduser()
     if not config_path.is_absolute():
         config_path = (PROJECT_ROOT / config_path).resolve()
@@ -46,5 +47,6 @@ def load_config(path: str | Path = CONFIG_PATH) -> dict[str, Any]:
         str((PROJECT_ROOT / value).resolve()) if not Path(value).is_absolute() else str(Path(value))
         for value in config["datasets"]
     ]
-    config["device"] = _available_device(config.get("device", "auto"))
+    if resolve_device:
+        config["device"] = _available_device(config.get("device", "auto"))
     return config

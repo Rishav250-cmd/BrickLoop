@@ -78,6 +78,14 @@ class PrototypeMemory:
         winner = max(votes, key=lambda label: (len(votes[label]), float(np.mean(votes[label]))))
         return winner, float(np.mean(votes[winner]))
 
+    def class_similarity(self, embedding, class_id, k: int = 3) -> float | None:
+        """Mean of the top-k similarities to the prototypes of one class; None if the class has none."""
+        rows = [i for i, label in enumerate(self.class_ids) if label == class_id]
+        if not rows:
+            return None
+        sims = np.sort(self.embeddings[rows] @ self._vector(embedding)[0])[::-1][:k]
+        return float(np.mean(sims))
+
     def max_similarity_to_known(self, embedding) -> float:
         return self.query(embedding, k=1)[1]
 

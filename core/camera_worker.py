@@ -21,6 +21,10 @@ through core/live.py; the worker reloads prototypes and suppressions so the next
 
 from __future__ import annotations
 
+import time
+
+_T_MODULE = time.time()                 # camera_worker module starts importing (interpreter is up)
+
 import argparse
 import json
 import math
@@ -28,7 +32,7 @@ import os
 import signal
 import sys
 import threading
-import time
+import traceback
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +42,10 @@ import numpy as np
 
 from core.colors import color_for
 from core.config import PROJECT_ROOT, load_config
+from core.profiling import NULL as NULL_PROFILER
+from core.profiling import Profiler, process_start_time
+
+_T_IMPORTED = time.time()               # cv2, numpy, core.config imported
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
@@ -262,6 +270,12 @@ def draw(frame: np.ndarray, detections: list[dict], counts: dict[str, int], fps:
         elif item["kind"] == "outside":   # model detection outside the work area: greyed, never asked about
             cv2.polylines(out, [_outline(item).reshape(-1, 1, 2)], True, (130, 130, 130), 1, cv2.LINE_AA)
             put_label(x1, y1, f"{item['class_name']} {item['confidence']:.2f}", (130, 130, 130))
+        elif item["kind"] == "fate":     # debug: every proposal with the stage that kept / dropped it
+            colour = (0, 220, 0) if item.get("kept") else (0, 140, 255) if item["stage"] in FATE_LATE else (0, 0, 230)
+            x2, y2 = int(item["bbox"][2]), int(item["bbox"][3])
+            cv2.rectangle(out, (x1, y1), (x2, y2), colour, 1, cv2.LINE_AA)
+            cv2.putText(out, fate_label(item), (x1 + 2, max(10, y2 - 3)), cv2.FONT_HERSHEY_SIMPLEX, scale * 0.38,
+                        colour, 1, cv2.LINE_AA)
         elif item["kind"] == "suppressed":
             _dashed(out, _outline(item), (150, 150, 150), 1, dash=6)
             put_label(x1, y1, f"hidden {item['class_name']} {item['confidence']:.2f}", (150, 150, 150))
@@ -293,6 +307,21 @@ def draw(frame: np.ndarray, detections: list[dict], counts: dict[str, int], fps:
     return out
 
 
+FATE_LATE = {"not a part", "background", "known (novelty threshold)", "novel: cluster not surfaced yet", "known part"}
+
+
+def fate_label(fate: dict) -> str:
+    """Short label of a proposal fate for the debug overlay, e.g. "not a part d.91 h.75"."""
+    detail = fate.get("detail") or {}
+    parts = [fate["stage"].replace("novel: cluster not surfaced yet", "novel: pending")]
+    for key, short in (("dino", "d"), ("hsv", "h"), ("similarity", "s"), ("own_class_sim", "own"), ("area", "a"),
+                       ("inside", "in")):
+        value = detail.get(key)
+        if isinstance(value, (int, float)):
+            parts.append(f"{short}{value:.0f}" if key == "area" else f"{short}{value:.2f}")
+    return " ".join(parts)
+
+
 # ---------------------------------------------------------------- loop
 def auto_detect_every(t_detect: float, t_other: float, target_fps: float, max_n: int = 15) -> int:
     """Smallest N so that N frames (1 detection + N frame overheads) take <= N / target_fps seconds."""
@@ -318,7 +347,9 @@ class Analyzer:
     -> clusters) and publish the result for drawing and for the dashboard's "Freeze frame"."""
 
     def __init__(self, inference, config: dict, session: str, out: Path, display_conf: float,
-                 source_key: str = "0", roi: list[float] | None = None):
+                 source_key: str = "0", roi: list[float] | None = None, profiler: Profiler | None = None,
+                 out_logs: Path | None = None):
+        self.prof = prof = profiler or NULL_PROFILER
         from core.live import (BackgroundStore, ProposalGate, background_dir, camera_video, load_suppression,
                                suppression_version)
         from core.novelty import NoveltyDetector
@@ -329,21 +360,27 @@ class Analyzer:
         # replay's shape gate (aspect >= 1.1) was tuned for elongated pins/beams; round parts (gears) are ~1.0
         self.config["proposal_min_aspect"] = float(config.get("live_proposal_min_aspect", 1.0))
         self.config["proposal_max_aspect"] = 1e9   # long proposals are judged by the live shape filter instead
+        self.config.update(live_novelty_config(config))
         inference.config = self.config            # NoveltyDetector reads its config from the inference object
         self.inference = inference
         self.connection = inference.connection
         self.session, self.video = session, camera_video(session)
         self.display_conf = display_conf
-        self.suppress_threshold = float(config.get("live_suppress_similarity", 0.85))
+        self.suppress_threshold = float(config.get("live_hide_similarity", 0.88))
+        self.suppress_min_hsv = float(config.get("live_suppress_min_hsv", config.get("live_ignore_min_hsv", 0.70)))
+        self.log_path = (out_logs or out / "logs") / "suppressions.jsonl"
         self.frames_dir = out / "frames" / session
         self.frames_dir.mkdir(parents=True, exist_ok=True)
         self.latest = out / "latest"
         self.proto_path = Path(config["prototypes_dir"]) / "prototypes.npz"
         self._proto_mtime = self.proto_path.stat().st_mtime if self.proto_path.exists() else None
-        prototypes = PrototypeMemory.load(config["prototypes_dir"]) if self.proto_path.exists() else PrototypeMemory()
-        self.detector = NoveltyDetector(inference, prototypes=prototypes, video=self.video,
-                                        state_dir=config["cache_dir"], persist=True)
+        with prof.timer("startup", "prototypes + FAISS load"):
+            prototypes = PrototypeMemory.load(config["prototypes_dir"]) if self.proto_path.exists() else PrototypeMemory()
+        with prof.timer("startup", "novelty detector (cluster state)"):
+            self.detector = NoveltyDetector(inference, prototypes=prototypes, video=self.video,
+                                            state_dir=config["cache_dir"], persist=True)
         self.source_key = source_key
+        t_bg = time.perf_counter()
         self.background = BackgroundStore(background_dir(out, source_key))
         self.background_frames = background_dir(out, source_key) / "frames"
         self.gate = ProposalGate(
@@ -352,8 +389,13 @@ class Analyzer:
             min_solidity=float(config.get("live_min_solidity", 0.5)),
             roi_fraction=float(config.get("live_roi_min_inside", 0.7)),
             background_similarity=float(config.get("live_background_similarity", 0.65)),
-            long_match=float(config["suggest_threshold"]))
+            long_match=float(config["suggest_threshold"]),
+            background_min_dino=_opt_float(config.get("live_background_min_dino", 0.60)),
+            background_min_hsv=_opt_float(config.get("live_background_min_hsv", 0.70)),
+            grey_min_dino=float(config.get("live_grey_min_dino", 0.85)))
         self.detector.proposal_gate = self.gate
+        self.max_area_frac = float(config.get("live_max_area_frac", 0.25))
+        self.update_area_limit()
         self.learning_remaining = 0
         self.learned = {"features": 0, "detections": 0}
         self.bg_suppressed = self.connection.execute(
@@ -362,6 +404,9 @@ class Analyzer:
         self._load_suppression, self._suppression_version = load_suppression, suppression_version
         self._supp_version = suppression_version(self.connection)
         self.suppression = load_suppression(self.connection, source_key)
+        self._supp_hsv_cache: dict[int, np.ndarray | None] = {}
+        self.suppression_hsv = self._load_suppression_hsv()
+        prof.add("startup", "background store + suppression list", 1000 * (time.perf_counter() - t_bg))
         self.suppressed_tracks: set = set()
         self._track_vectors: dict = {}
         self.track_ttl = float(config.get("live_track_embed_ttl", 5.0))
@@ -413,6 +458,7 @@ class Analyzer:
                 traceback.print_exc()
                 self.stats["errors"] += 1
                 self.stats["last_error"] = f"{type(error).__name__}: {error}"
+                self.prof.count(f"key frame errors: {type(error).__name__}: {str(error)[:60]}")
             finally:
                 self._busy = False
 
@@ -431,6 +477,7 @@ class Analyzer:
         version = self._suppression_version(self.connection)
         if version != self._supp_version:
             self.suppression = self._load_suppression(self.connection, self.source_key)
+            self.suppression_hsv = self._load_suppression_hsv()
             self.bg_suppressed = self.connection.execute(
                 "SELECT COUNT(*) FROM suppression WHERE active=1 AND reason='background' AND source_key=?",
                 (self.source_key,)).fetchone()[0]
@@ -444,6 +491,88 @@ class Analyzer:
                 if status.get(cluster["id"]) in {"labelled", "ignored"}:
                     cluster["status"] = status[cluster["id"]]
         self.class_ids = {row["name"]: int(row["id"]) for row in self.connection.execute("SELECT id, name FROM part_class")}
+
+    def update_area_limit(self) -> None:
+        """Largest proposal: live_max_area_frac (25%) of the work area, of the frame without one."""
+        frac = self.max_area_frac
+
+        def limit(shape):
+            height, width = int(shape[0]), int(shape[1])
+            roi = self.gate.roi
+            if roi:
+                return frac * max(1.0, (roi[2] - roi[0]) * width) * max(1.0, (roi[3] - roi[1]) * height)
+            return frac * width * height
+        self.detector.max_proposal_area_fn = limit
+
+    def _load_suppression_hsv(self) -> list:
+        """Colour histogram of each active suppression row (same order as load_suppression), from the frame the
+        "Not a part" answer was given on; None where that frame is gone (background rows: DINOv2 only)."""
+        from core.novelty import NoveltyDetector
+
+        rows = self.connection.execute(
+            """SELECT s.id, s.bbox, d.polygon, COALESCE(f1.image_path, f2.image_path) AS image_path
+               FROM suppression s LEFT JOIN detection d ON d.id = s.detection_id
+               LEFT JOIN frame f1 ON f1.id = s.frame_id LEFT JOIN frame f2 ON f2.id = d.frame_id
+               WHERE s.active=1 AND (s.reason='user' OR s.source_key IS ?) ORDER BY s.id""",
+            (self.source_key,)).fetchall()
+        out = []
+        for row in rows:
+            sid = int(row["id"])
+            if sid not in self._supp_hsv_cache:
+                hist = None
+                image = cv2.imread(row["image_path"]) if row["image_path"] and row["bbox"] else None
+                if image is not None:
+                    item = {"bbox": json.loads(row["bbox"]),
+                            "polygon": json.loads(row["polygon"]) if row["polygon"] else None}
+                    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                    hist = NoveltyDetector._combined_feature(rgb, item, np.ones(384, np.float32))[384:]
+                    hist = hist / max(float(np.linalg.norm(hist)), 1e-12)
+                self._supp_hsv_cache[sid] = hist
+            out.append(self._supp_hsv_cache[sid])
+        return out
+
+    def _suppressed(self, rgb: np.ndarray, detections: list[dict], vectors: np.ndarray) -> list[dict | None]:
+        """Per detection: the matching suppression row ({dino, hsv, row}) or None. Hidden only if DINOv2 >=
+        live_suppress_similarity (0.88) AND the colour histogram >= live_suppress_min_hsv where known."""
+        from core.novelty import NoveltyDetector
+
+        out: list[dict | None] = [None] * len(detections)
+        if not len(vectors) or not len(self.suppression):
+            return out
+        unit = np.asarray(vectors, dtype=np.float32)
+        unit = unit / np.maximum(np.linalg.norm(unit, axis=1, keepdims=True), 1e-12)
+        sims = unit @ self.suppression.T
+        for i, det in enumerate(detections):
+            candidates = np.flatnonzero(sims[i] >= self.suppress_threshold)
+            if not len(candidates):
+                continue
+            hist = None
+            for j in candidates[np.argsort(-sims[i][candidates])]:
+                ref = self.suppression_hsv[j] if j < len(self.suppression_hsv) else None
+                hsv = None
+                if ref is not None:
+                    if hist is None:
+                        hist = NoveltyDetector._combined_feature(rgb, det, np.ones(384, np.float32))[384:]
+                        hist = hist / max(float(np.linalg.norm(hist)), 1e-12)
+                    hsv = float(np.dot(hist, ref))
+                    grey = _grey(hist) >= 0.8 and _grey(ref) >= 0.8    # hue is noise on grey/black/white
+                    if hsv < self.suppress_min_hsv and not grey:
+                        continue
+                out[i] = {"dino": round(float(sims[i][j]), 3), "hsv": None if hsv is None else round(hsv, 3),
+                          "row": int(j)}
+                break
+        return out
+
+    def _log(self, entries: list[dict]) -> None:
+        if not entries:
+            return
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.log_path, "a") as stream:
+                for entry in entries:
+                    stream.write(json.dumps(entry) + "\n")
+        except OSError:
+            pass
 
     def _embed_tracks(self, rgb: np.ndarray, detections: list[dict]) -> np.ndarray:
         """DINOv2 embeddings of model detections, cached per ByteTrack id (DINOv2 is the costly step:
@@ -556,17 +685,22 @@ class Analyzer:
 
     # -- one key frame
     def process(self, job: dict) -> dict:
-        from core.live import centre_inside, roi_pixels, suppressed_mask
+        from core.live import centre_inside, roi_pixels
 
         self._apply_model_swap()
         if self.learning_remaining > 0:
             return self._learn(job)
         t0 = time.perf_counter()
-        self.refresh()
+        prof = self.prof
+        prof.add("keyframe", "queue wait (submit -> start)", 1000 * (time.time() - job["time"]))
+        with prof.timer("keyframe", "refresh (prototypes, suppression, clusters)"):
+            self.refresh()
         frame_idx, image, blur = job["frame_idx"], job["image"], job["blur"]
         path = self.frames_dir / f"{frame_idx:06d}.jpg"
-        cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        with prof.timer("keyframe", "save frame jpg"):
+            cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 90])
         con = self.connection
+        t_db = time.perf_counter()
         con.execute("""INSERT OR IGNORE INTO frame(video, frame_idx, image_path, blur_score, source, session, captured_at, roi)
                        VALUES (?, ?, ?, ?, 'camera', ?, ?, ?)""",
                     (self.video, frame_idx, str(path), blur, self.session,
@@ -574,15 +708,21 @@ class Analyzer:
                      json.dumps(self.gate.roi) if self.gate.roi else None))  # work area -> dataset crop
         frame_id = int(con.execute("SELECT id FROM frame WHERE video=? AND frame_idx=?",
                                    (self.video, frame_idx)).fetchone()["id"])
+        prof.add("keyframe", "DB insert frame (incl. lock wait)", 1000 * (time.perf_counter() - t_db))
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         detections = job["detections"]
         roi_px = roi_pixels(self.gate.roi, image.shape[1], image.shape[0])
         # model detections outside the work area are never stored or asked about
         shown = [d for d in detections if d["confidence"] >= self.display_conf
                  and (roi_px is None or centre_inside(d["bbox"], roi_px))]
+        t_emb = time.perf_counter()
         vectors = self._embed_tracks(rgb, shown)
+        prof.add("keyframe", "embed model detections (DINOv2)", 1000 * (time.perf_counter() - t_emb))
+        prof.add("keyframe", "  model detections embedded (count)", self.stats.get("embedded_last", 0))
         self.stats["embed_ms"] = round(1000 * (time.perf_counter() - t0), 1)
-        hidden = suppressed_mask(vectors, self.suppression, self.suppress_threshold)
+        t_db = time.perf_counter()
+        matches = self._suppressed(rgb, shown, vectors)
+        hidden = [m is not None for m in matches]
         objects = []
         for i, (det, vector, is_hidden) in enumerate(zip(shown, vectors, hidden)):
             cursor = con.execute(
@@ -599,18 +739,36 @@ class Analyzer:
                             "bbox": det["bbox"], "polygon": det["polygon"], "track_id": det["track_id"],
                             "suppressed": bool(is_hidden)})
         con.commit()
+        prof.add("keyframe", "DB insert detections + embeddings", 1000 * (time.perf_counter() - t_db))
         # tracks hidden until they disappear; re-checked on every key frame
         seen = {d["track_id"] for d in shown if d["track_id"] is not None}
         newly = {d["track_id"] for d, h in zip(shown, hidden) if h and d["track_id"] is not None}
         self.suppressed_tracks = (self.suppressed_tracks - seen) | newly
 
+        embedded = {id(d): v for d, v in zip(shown, vectors)}   # containment exception compares to prototypes
         known = [{"class_id": self.class_ids.get(d["class_name"]), "confidence": d["confidence"], "bbox": d["bbox"],
-                  "polygon": d["polygon"] or None, "track_id": None if d["track_id"] is None else str(d["track_id"])}
+                  "polygon": d["polygon"] or None, "track_id": None if d["track_id"] is None else str(d["track_id"]),
+                  "embedding": embedded.get(id(d))}
                  for d in detections]
         t_nov = time.perf_counter()
-        novelty = self.detector.process_frame({"frame_idx": frame_idx, "image_path": str(path), "blur_score": blur},
-                                              known)
+        novelty = self.detector.process_frame({"frame_idx": frame_idx, "image_path": str(path), "blur_score": blur,
+                                               "time": job.get("scene_time", job["time"])}, known)
+        fates = novelty.get("fates") or []
+        stamp = {"time": round(job["time"], 3), "session": self.session, "frame_idx": frame_idx}
+        self._log([{**stamp, "kind": "model detection", "class_name": d["class_name"], "track_id": d["track_id"],
+                    "bbox": d["bbox"], **m} for d, m in zip(shown, matches) if m is not None]
+                  + [{**stamp, "kind": "proposal", "stage": f["stage"], "bbox": f["bbox"], **f.get("detail", {})}
+                     for f in fates if f["stage"] in ("not a part", "background")])
         novelty_ms = 1000 * (time.perf_counter() - t_nov)
+        prof.add("keyframe", "novelty total", novelty_ms)
+        for stage, ms in getattr(self.detector, "last_timings", {}).items():
+            if stage == "fastsam load":
+                prof.info["fastsam_load_s"] = round(ms / 1000, 2)
+                prof.mark("FastSAM loaded (lazily, inside the first key frame)", once=True)
+            elif stage == "proposals embedded":
+                prof.add("keyframe", "  proposals embedded (count)", ms)
+            else:
+                prof.add("keyframe", f"  novelty: {stage}", ms)
         if novelty.get("skip_reason") == "known_drop":
             self.stats["skipped_known_drop"] += 1
         dropped = dict(novelty.get("dropped") or {})
@@ -640,12 +798,44 @@ class Analyzer:
         result = {"frame_idx": frame_idx, "frame_id": frame_id, "time": time.time(), "objects": objects,
                   "surfaced_clusters": surfaced, "pending_clusters": sum(c.get("status") == "pending" for c in clusters),
                   "skip_reason": novelty.get("skip_reason"), "analysis_ms": round(elapsed, 1), "dropped": dropped,
-                  "proposal_counts": novelty.get("proposal_counts", {})}
+                  "proposal_counts": novelty.get("proposal_counts", {}), "fates": fates,
+                  "blur_threshold": job.get("blur_threshold"), "reason": job.get("reason")}
         self.result = result
+        prof.add("keyframe", "total", elapsed)
+        prof.mark("first key frame analysed", once=True)
+        prof.count("key frames analysed")
         atomic_write_json(self.latest / "keyframe.json", {
             **result, "video": self.video, "session": self.session, "image_path": str(path),
             "width": int(image.shape[1]), "height": int(image.shape[0]), "blur_score": blur})
         return result
+
+
+def live_novelty_config(config: dict) -> dict:
+    """NoveltyDetector settings for the live camera (opt-in keys; replay keeps its behaviour)."""
+    return {
+        "proposal_cache": False,                # every key frame is new: no npz per frame
+        "defer_commits": True,                  # one DB commit per key frame
+        "state_save_interval_s": float(config.get("live_state_save_interval_s", 2.0)),
+        "blur_threshold": 1e9,                  # the worker's AutoBlur gate already chose a sharp frame
+        "ignore_min_dino": _opt_float(config.get("live_ignore_min_dino", 0.88)),
+        "ignore_min_hsv": float(config.get("live_ignore_min_hsv", 0.70)),
+        "grey_min_dino": float(config.get("live_grey_min_dino", 0.85)),
+        "containment_check": True,
+        "containment_min_class_sim": float(config.get("live_containment_min_class_sim", 0.75)),
+        "surface_window_s": float(config.get("live_surface_window_s", 4.0)),
+        "surface_sightings": int(config.get("live_surface_sightings", 3)),
+        "surface_coherence": float(config.get("live_surface_coherence", 0.7)),
+    }
+
+
+def _grey(hist: np.ndarray) -> float:
+    """Unsaturated share of a 128-bin H x S histogram (see core.novelty.grey_share)."""
+    h = np.abs(np.asarray(hist, dtype=np.float32)).reshape(16, 8)
+    return float(h[:, :2].sum() / max(float(h.sum()), 1e-12))
+
+
+def _opt_float(value):
+    return None if value in (None, "", "off") else float(value)
 
 
 def _round(values):
@@ -663,8 +853,32 @@ def overlays_from(result: dict | None, suppressed_tracks: set, debug: bool, max_
 
 
 # ---------------------------------------------------------------- loop
+def _timed_imports(prof: Profiler) -> None:
+    """--profile: import the heavy libraries one by one so the startup timeline shows each."""
+    import importlib
+
+    for name in ("torch", "ultralytics", "transformers", "faiss", "core.infer", "core.novelty", "core.live"):
+        t = time.perf_counter()
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            continue
+        prof.add("startup", f"import {name}", 1000 * (time.perf_counter() - t))
+        prof.mark(f"import {name}")
+
+
 def run(args, config: dict) -> int:
-    from core.infer import blur_score
+    prof = Profiler(enabled=bool(getattr(args, "profile", False)), t0=process_start_time())
+    spec = str(args.source)
+    pipeline = args.pipeline
+    if pipeline == "auto":     # cameras / streams: threaded; files and folders (tests): one sequential loop
+        pipeline = "threaded" if spec.isdigit() or "://" in spec else "sequential"
+    if prof.enabled:
+        prof.marks += [("python interpreter up (camera_worker import starts)", _T_MODULE - prof.t0),
+                       ("import cv2, numpy, core.config", _T_IMPORTED - prof.t0)]
+        prof.mark("run() entered")
+        if pipeline == "sequential":
+            _timed_imports(prof)
 
     out = Path(args.out).expanduser()
     out = out if out.is_absolute() else PROJECT_ROOT / out
@@ -674,49 +888,99 @@ def run(args, config: dict) -> int:
     stop_flag.unlink(missing_ok=True)  # a stale flag from the last run must not stop this one
     control_path = out / "control.json"
 
-    source = Source(str(args.source), loop=args.loop, width=args.width, height=args.height)
-    if not source.opened():
-        print(source.error_message(), file=sys.stderr, flush=True)
-        atomic_write_json(latest / "status.json", {"running": False, "error": source.error_message(),
-                                                     "source": str(args.source), "time": time.time()})
-        return 2
-
     if args.device:
         config["device"] = args.device
+    if pipeline == "sequential":
+        from core.config import _available_device
+        config["device"] = _available_device(config.get("device", "auto"))
     model_path = resolve_model_path(args.weights, config)
     imgsz = args.imgsz or int(config.get("live_imgsz", 640))
     conf = args.conf if args.conf is not None else float(config.get("live_conf", 0.5))
     track_conf = min(conf, float(config.get("live_track_conf", 0.1)))
     target_fps = float(config.get("live_target_fps", 5))
     fixed_every = args.detect_every if args.detect_every is not None else int(config.get("live_detect_every", 0))
-    analysis = args.analysis or ("thread" if config.get("live_novelty", True) else "off")
+    analysis = args.analysis or (("process" if pipeline == "threaded" else "thread")
+                                 if config.get("live_novelty", True) else "off")
+    if pipeline == "sequential" and analysis == "process":
+        analysis = "thread"
+    if pipeline == "threaded" and analysis in ("thread", "sync"):
+        analysis = "process"              # the threaded pipeline always analyses in its own process
     interval = args.analyze_every if args.analyze_every is not None else float(config.get("live_analyze_every", 0.7))
-    blur_threshold = float(config.get("live_blur_threshold", config["blur_threshold"]))
+    live_blur = config.get("live_blur_threshold", config["blur_threshold"])
+    blur_threshold = float(config["blur_threshold"] if str(live_blur).lower() == "auto" else live_blur)
+    if getattr(args, "blur_threshold", None) is not None:
+        blur_threshold = config["blur_threshold"] = float(args.blur_threshold)   # novelty re-checks config's value
     session = datetime.now().strftime("%Y%m%d_%H%M%S")
     from core.config import CONFIG_PATH
     from core.live import centre_inside, get_roi, roi_pixels, source_key as make_source_key
 
-    key = make_source_key(str(args.source))
+    key = make_source_key(spec)
     fixed_roi = [float(v) for v in args.roi.split(",")] if args.roi else None
     roi = fixed_roi or get_roi(key, config)
+    saved = sorted((config.get("live_roi") or {}).keys())
+    if roi is None:
+        print(f"[camera] no work area for source '{key}' in config.yaml live_roi"
+              + (f" (saved for: {', '.join(saved)})" if saved else " (none saved)")
+              + ": the whole frame is used. Dashboard → Live camera → Work area → Save work area, or --roi x1,y1,x2,y2",
+              flush=True)
+    else:
+        print(f"[camera] work area for source '{key}': {roi}" + (" (--roi)" if fixed_roi else " (config live_roi)"), flush=True)
     config_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
     requests_path = out / "requests" / "learn_background.json"
     reload_flag = out / "reload.flag"
     reload_flag.unlink(missing_ok=True)
     follow_config = not args.weights           # explicit --weights: only reload.flag can change the model
 
+    client = None
+    if pipeline == "threaded" and analysis != "off":
+        # spawn first: FastSAM / DINOv2 / FAISS take ~10 s to load there, in parallel with the camera and YOLO
+        from core.analysis_process import AnalysisClient
+
+        client = AnalysisClient({
+            "config": config, "weights": str(model_path), "session": session, "out": str(out), "conf": conf,
+            "source_key": key, "roi": roi, "profile": prof.enabled, "t0": prof.t0,
+            "learn_background": args.learn_background})
+        prof.mark("analysis process spawned")
+
+    t_open = time.perf_counter()
+    source = Source(spec, loop=args.loop, width=args.width, height=args.height)
+    opened = source.opened()
+    prof.add("startup", "camera open + first frame", 1000 * (time.perf_counter() - t_open))
+    prof.mark(f"camera open, first raw frame read ({source.kind})")
+    if not opened:
+        if client is not None:
+            client.stop(timeout=2)
+        print(source.error_message(), file=sys.stderr, flush=True)
+        atomic_write_json(latest / "status.json", {"running": False, "error": source.error_message(),
+                                                     "source": spec, "time": time.time()})
+        return 2
+
+    if pipeline == "threaded":
+        return run_threaded(args, config, prof, source, out, session=session, key=key, roi=roi, fixed_roi=fixed_roi,
+                            model_path=model_path, imgsz=imgsz, conf=conf, track_conf=track_conf,
+                            analysis=analysis, interval=interval, client=client)
+
+    from core.infer import blur_score
+
     analyzer = None
     if analysis == "off":
         model, device = load_model(model_path, config["device"], imgsz)
+        prof.mark("YOLO loaded + warm-up (analysis off)")
     else:
         from core.infer import Inference
         from core.live import ensure_model_classes
 
         inference = Inference(model_path, config=config)
+        for step, seconds in getattr(inference, "load_times", {}).items():
+            prof.add("startup", step, 1000 * seconds)
+        prof.mark("Inference ready: YOLO + DINOv2 loaded, DB set up")
         model, device = inference.model, inference.device
         ensure_model_classes(inference.connection, inference.model.names.values())
-        model.predict(np.zeros((imgsz, imgsz, 3), np.uint8), imgsz=imgsz, device=device, verbose=False)
-        analyzer = Analyzer(inference, config, session, out, conf, source_key=key, roi=roi)
+        with prof.timer("startup", "YOLO warm-up predict"):
+            model.predict(np.zeros((imgsz, imgsz, 3), np.uint8), imgsz=imgsz, device=device, verbose=False)
+        prof.mark("YOLO warm-up done")
+        analyzer = Analyzer(inference, config, session, out, conf, source_key=key, roi=roi, profiler=prof)
+        prof.mark("analyzer ready: prototypes/FAISS, cluster state, background, suppression (FastSAM still lazy)")
         if analysis == "thread":
             analyzer.start()
     names = {int(k): v for k, v in model.names.items()}
@@ -742,12 +1006,20 @@ def run(args, config: dict) -> int:
     last_blur = None
     debug = False
     last_control = 0.0
+    profile_path = out / "profile" / "worker.json"
+    last_dump = 0.0
+    prof.info.update(source=str(args.source), source_kind=source.kind, device=device, imgsz=imgsz,
+                     analysis=analysis, session=session, analyze_every_s=interval, blur_threshold=blur_threshold)
     try:
         while not stopper.stop and not stop_flag.exists():
             if args.max_frames and frame_count >= args.max_frames:
                 break
             t0 = time.perf_counter()
+            busy = "busy" if analyzer is not None and analysis == "thread" and analyzer.busy else "idle"
             frame = source.read()
+            t_cap = time.perf_counter()
+            prof.add("frame", "capture", 1000 * (t_cap - t0))
+            prof.add("frame", f"capture (analysis {busy})", 1000 * (t_cap - t0))
             if frame is None:
                 print("[camera] source ended", flush=True)
                 break
@@ -807,6 +1079,8 @@ def run(args, config: dict) -> int:
                                      device=device, verbose=False)[0]
                 tracked = extract(result, names)
                 dt = time.perf_counter() - td
+                prof.add("frame", "YOLO track", 1000 * dt)
+                prof.add("frame", f"YOLO track (analysis {busy})", 1000 * dt)
                 t_detect = dt if t_detect is None else 0.8 * t_detect + 0.2 * dt
                 detect_count += 1
                 last_detect_frame = frame_count
@@ -815,15 +1089,26 @@ def run(args, config: dict) -> int:
                 learning = analyzer is not None and analyzer.learning_remaining > 0
                 wait = min(interval, float(config.get("live_learn_interval", 0.4))) if learning else interval
                 if analyzer is not None and time.time() - last_submit >= wait and not (analysis == "thread" and analyzer.busy):
+                    t_blur = time.perf_counter()
                     small = cv2.resize(frame, (1620, int(frame.shape[0] * 1620 / frame.shape[1]))) if frame.shape[1] != 1620 else frame
                     last_blur = blur_score(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))  # calibrated on 1620-px frames
+                    prof.add("frame", "blur score (key frame candidates)", 1000 * (time.perf_counter() - t_blur))
+                    prof.add("blur", "score", last_blur)
                     if last_blur <= blur_threshold:
                         job = {"frame_idx": frame_count, "image": frame.copy(), "detections": tracked,
-                               "blur": last_blur, "time": time.time()}
+                               "blur": last_blur, "time": time.time(),
+                               # files: scene time = media time, so "3 sightings within 4 s" does not depend on
+                               # how long analysis takes (sync mode / tests)
+                               "scene_time": started + frame_count / (args.max_fps or 15.0)
+                               if source.kind in ("folder", "video") else time.time()}
                         last_submit = time.time()
                         analyzer.process(job) if analysis == "sync" else analyzer.submit(job)
+                        prof.count("key frames submitted")
                     else:
                         analyzer.stats["skipped_blur"] += 1
+                        prof.count("key frames skipped (blur)")
+                elif analyzer is not None and time.time() - last_submit >= wait:
+                    prof.count("key frame due but analysis busy")
 
             suppressed_tracks = analyzer.suppressed_tracks if analyzer else set()
             roi_px = roi_pixels(roi, frame.shape[1], frame.shape[0])
@@ -852,11 +1137,19 @@ def run(args, config: dict) -> int:
                 info = f"? {n_novel}  suggested {n_sugg}  hidden {len(hidden)}" + (f"  NEW PART x{surfaced}" if surfaced else "")
                 if analyzer.learning_remaining > 0:
                     info = f"LEARNING BACKGROUND ({analyzer.learning_remaining} key frames left)"
+            t_draw = time.perf_counter()
             annotated = draw(frame, visible, counts, fps, model_name, stale=not detected, overlays=overlays, info=info,
                              roi_px=roi_px)
+            t_enc = time.perf_counter()
+            prof.add("frame", "draw", 1000 * (t_enc - t_draw))
             ok, jpg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            t_write = time.perf_counter()
+            prof.add("frame", "JPEG encode", 1000 * (t_write - t_enc))
             if ok:
                 atomic_write_bytes(latest / "frame.jpg", jpg.tobytes())
+                prof.add("frame", "JPEG size (KB)", len(jpg) / 1024)
+            prof.add("frame", "write frame.jpg", 1000 * (time.perf_counter() - t_write))
+            t_json = time.perf_counter()
             atomic_write_json(latest / "detections.json", {
                 "frame": frame_count, "detected_at_frame": last_detect_frame, "time": time.time(),
                 "width": int(frame.shape[1]), "height": int(frame.shape[0]),
@@ -884,6 +1177,19 @@ def run(args, config: dict) -> int:
                                    "learned": analyzer.learned,
                                    "suppressed_detections": analyzer.bg_suppressed}}
             atomic_write_json(latest / "status.json", status)
+            prof.add("frame", "write detections.json + status.json", 1000 * (time.perf_counter() - t_json))
+            prof.add("frame", "loop total", 1000 * (time.perf_counter() - t0))
+            if frame_times and len(frame_times) > 1:
+                prof.add("frame", "frame interval (1/fps)", 1000 * (frame_times[-1] - frame_times[-2]))
+            prof.mark("first frame written (frame.jpg)", once=True)
+            if visible:
+                prof.mark("first frame with detections written", once=True)
+            if prof.enabled and time.time() - last_dump > 2:
+                prof.info.update(frames=frame_count + 1, detect_every=detect_every, fps=round(fps, 2),
+                                 analysis_stats={k: v for k, v in (analyzer.stats if analyzer else {}).items()
+                                                 if k not in {"dropped_total"}})
+                prof.dump(profile_path)
+                last_dump = time.time()
 
             # per-frame cost without detection, for auto detect_every
             elapsed = time.perf_counter() - t0 - dt
@@ -903,6 +1209,11 @@ def run(args, config: dict) -> int:
         source.release()
         if analyzer is not None and analysis == "thread":
             analyzer.stop()
+        if analyzer is not None:
+            try:
+                analyzer.detector._save_state(force=True)   # state saves are throttled during the run
+            except Exception as error:  # noqa: BLE001
+                print(f"[camera] could not save cluster state: {error}", flush=True)
         stop_flag.unlink(missing_ok=True)
         status_path = latest / "status.json"
         status = _read_json(status_path)
@@ -917,7 +1228,429 @@ def run(args, config: dict) -> int:
             line += (f"; {analyzer.stats['analyses']} key frames analysed, {analyzer.stats['avg_ms']:.0f} ms average, "
                      f"{analyzer.stats['skipped_blur']} skipped (blur)")
         print(line, flush=True)
+        if prof.enabled:
+            prof.info.update(frames=frame_count, run_s=round(total, 1), average_fps=round(frame_count / total, 2) if total else 0)
+            blur = list(prof.samples.get("blur", {}).get("score", []))
+            if blur:
+                prof.info["blur_percentiles (p5,p25,p50,p75,p95)"] = [round(float(v), 3) for v in np.percentile(blur, [5, 25, 50, 75, 95])]
+            prof.dump(profile_path)
+            print(prof.report(), flush=True)
     return 0
+
+
+# ---------------------------------------------------------------- threaded live pipeline
+class DetectorThread(threading.Thread):
+    """YOLO + ByteTrack on the newest captured frame, as fast as the GPU allows. The model loads here, so the
+    render loop already streams raw frames while it loads."""
+
+    def __init__(self, grabber, model_path: Path, device: str, imgsz: int, track_conf: float, prof: Profiler,
+                 on_detect=None):
+        super().__init__(name="detector", daemon=True)
+        self.grabber, self.model_path, self.device, self.imgsz = grabber, model_path, device, imgsz
+        self.track_conf, self.prof, self.on_detect = track_conf, prof, on_detect
+        self.model = None
+        self.names: dict[int, str] = {}
+        self.state = "loading model"
+        self.error: str | None = None
+        self._lock = threading.Lock()
+        self.detections: list[dict] = []
+        self.det_index, self.det_time = -1, 0.0
+        self.detect_count = 0
+        self.track_ms: deque[float] = deque(maxlen=60)
+        self.times: deque[float] = deque(maxlen=60)
+        self.stopped = False
+        self.pending_weights: Path | None = None
+        self.swapped: Path | None = None
+
+    def snapshot(self) -> tuple[list[dict], int, float]:
+        with self._lock:
+            return self.detections, self.det_index, self.det_time
+
+    @property
+    def fps(self) -> float:
+        t = list(self.times)
+        return (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else 0.0
+
+    def run(self) -> None:
+        try:
+            t = time.perf_counter()
+            if self.device in (None, "auto"):
+                from core.config import _available_device
+                self.device = _available_device("auto")
+            self.model, self.device = load_model(self.model_path, self.device, self.imgsz)
+            self.names = {int(k): v for k, v in self.model.names.items()}
+            self.prof.add("startup", "YOLO import + load + warm-up (detector thread)", 1000 * (time.perf_counter() - t))
+            self.prof.mark("YOLO ready (detector thread)")
+            self.state = "running"
+        except Exception as error:  # noqa: BLE001 - keep streaming raw frames, show the error
+            self.state, self.error = "error", f"{type(error).__name__}: {error}"
+            print(f"[camera] model load failed: {self.error}", flush=True)
+            return
+        last = -1
+        while not self.stopped:
+            if self.pending_weights is not None:
+                self._swap(self.pending_weights)
+            index, frame, t_frame = self.grabber.latest(last, timeout=0.5)
+            if frame is None or index == last:
+                if self.grabber.ended:
+                    break
+                continue
+            last = index
+            t0 = time.perf_counter()
+            try:
+                result = self.model.track(frame, persist=True, tracker="bytetrack.yaml", imgsz=self.imgsz,
+                                          conf=self.track_conf, device=self.device, verbose=False)[0]
+                detections = extract(result, self.names)
+            except Exception as error:  # noqa: BLE001
+                self.error = f"{type(error).__name__}: {error}"
+                continue
+            ms = 1000 * (time.perf_counter() - t0)
+            self.track_ms.append(ms)
+            self.times.append(time.time())
+            self.prof.add("detector", "YOLO track", ms)
+            with self._lock:
+                self.detections, self.det_index, self.det_time = detections, index, t_frame
+            self.detect_count += 1
+            if self.on_detect is not None:
+                try:
+                    self.on_detect(index, frame, t_frame, detections)
+                except Exception as error:  # noqa: BLE001
+                    traceback.print_exc()
+                    self.error = f"key frame: {type(error).__name__}: {error}"
+
+    def request_swap(self, weights: Path) -> None:
+        self.pending_weights = Path(weights)
+
+    def _swap(self, weights: Path) -> None:
+        self.pending_weights = None
+        try:
+            model, _ = load_model(weights, self.device, self.imgsz)
+        except Exception as error:  # noqa: BLE001 - keep running the old model
+            print(f"[camera] reload of {weights} failed, keeping {self.model_path.name}: {error}", flush=True)
+            return
+        self.model, self.model_path = model, weights
+        self.names = {int(k): v for k, v in model.names.items()}
+        with self._lock:
+            self.detections = []
+        self.swapped = weights
+        print(f"[camera] model reloaded: {weights.name} ({len(self.names)} classes)", flush=True)
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, *, session: str, key: str,
+                 roi, fixed_roi, model_path: Path, imgsz: int, conf: float, track_conf: float, analysis: str,
+                 interval: float, client=None) -> int:
+    """Live pipeline: capture thread -> detector thread (YOLO track, key-frame choice) -> render loop (draw,
+    JPEG, MJPEG hub, throttled file fallback); key frames go to the analysis process (drop-old queue)."""
+    from core.config import CONFIG_PATH
+    from core.config import load_config as _load_config
+    from core.infer import blur_score
+    from core.live import centre_inside, get_roi, roi_pixels
+    from core.live_pipeline import AutoBlur, FrameGrabber, KeyframePolicy, follow_overlays, scene_thumb
+    from core.live_stream import StreamHub, StreamServer
+
+    latest = out / "latest"
+    stop_flag, control_path = out / "stop.flag", out / "control.json"
+    requests_path, reload_flag = out / "requests" / "learn_background.json", out / "reload.flag"
+    follow_config = not args.weights
+    config_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else None
+
+    hub = StreamHub()
+    server = None
+    port = args.port if args.port is not None else int(config.get("live_stream_port", 8765))
+    if port >= 0:
+        try:
+            server = StreamServer(hub, port)
+            prof.mark(f"MJPEG server up ({server.url})")
+        except OSError as error:
+            print(f"[camera] MJPEG server not started: {error} (file fallback only)", flush=True)
+
+    grabber = FrameGrabber(source, max_fps=args.max_fps if source.kind in ("folder", "video") else 0)
+    grabber.start()
+
+
+    fixed_blur = config.get("live_blur_threshold", "auto")
+    if getattr(args, "blur_threshold", None) is not None:
+        fixed_blur = args.blur_threshold
+    blur_gate = AutoBlur(fixed=None if str(fixed_blur).lower() == "auto" else float(fixed_blur),
+                         margin=float(config.get("live_blur_margin", 0.03)),
+                         floor=float(config.get("live_blur_floor", 0.30)),
+                         ceiling=float(config.get("live_blur_ceiling", 0.9)))
+    policy = KeyframePolicy(min_interval=float(config.get("live_analyze_min_interval", 0.5)), heartbeat=interval,
+                            scene_diff=float(config.get("live_scene_diff", 6.0)),
+                            settle_s=float(config.get("live_settle_s", 3.0)))
+    keyinfo = {"blur": None, "skipped_blur": 0, "reason": None}
+    state = {"roi": roi}
+    learn_interval = float(config.get("live_learn_interval", 0.4))
+
+    def on_detect(index, frame, t_frame, detections):
+        if client is None:
+            return
+        roi_px = roi_pixels(state["roi"], frame.shape[1], frame.shape[0])
+        thumb = scene_thumb(frame, roi_px)
+        policy.observe(t_frame, thumb, [d["track_id"] for d in detections if d["confidence"] >= track_conf])
+        if not client.ready:
+            return
+        learning = client.learning_remaining > 0
+        reason = policy.due(t_frame, learn_interval if learning else None)
+        if reason is None:
+            return
+        t0 = time.perf_counter()
+        small = cv2.resize(frame, (1620, int(frame.shape[0] * 1620 / frame.shape[1]))) if frame.shape[1] != 1620 else frame
+        score = blur_score(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))   # calibrated on 1620-px frames
+        prof.add("detector", "blur score", 1000 * (time.perf_counter() - t0))
+        prof.add("blur", "score", score)
+        keyinfo["blur"] = score
+        threshold = blur_gate.threshold
+        blur_gate.add(score)
+        if score > threshold and not learning:
+            keyinfo["skipped_blur"] += 1
+            prof.count("key frames skipped (blur)")
+            return
+        client.submit({"frame_idx": index, "image": frame, "detections": detections, "blur": score,
+                       "time": t_frame, "blur_threshold": round(threshold, 3), "reason": reason})
+        policy.submitted(t_frame, thumb, reason)
+        keyinfo["reason"] = reason
+        prof.count(f"key frames submitted ({reason})")
+
+    detector = DetectorThread(grabber, model_path, config.get("device", "auto"), imgsz, track_conf, prof, on_detect=on_detect)
+    detector.start()
+
+    raw_dir = out / "raw" / session
+    if args.record:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[camera] source={args.source} ({source.kind}) model={model_path.name} imgsz={imgsz} conf={conf} "
+          f"analysis={analysis} pipeline=threaded session={session} work_area={roi} "
+          f"stream={server.url + '/stream' if server else None}", flush=True)
+    stopper = Stopper()
+    started = time.time()
+    frame_times: deque[float] = deque(maxlen=60)
+    rendered = 0
+    last_index = -1
+    debug = bool(args.debug)
+    last_control = last_files = last_status = last_dump = 0.0
+    quality = int(config.get("live_jpeg_quality", 75))
+    file_interval = float(config.get("live_file_interval", 0.25))
+    model_name = model_path.stem
+    # --weights other than config current_model: a candidate shown for a visual check, NOT deployed
+    preview = bool(args.weights) and resolve_model_path(None, config) != model_path
+    if preview:
+        print(f"[camera] PREVIEW of {model_path.name}: not deployed (current_model is "
+              f"{resolve_model_path(None, config).name})", flush=True)
+    status: dict = {}
+    profile_path = out / "profile" / "worker.json"
+    prof.info.update(source=str(args.source), source_kind=source.kind, imgsz=imgsz, analysis=analysis,
+                     pipeline="threaded", session=session, analyze_every_s=interval)
+    try:
+        while not stopper.stop and not stop_flag.exists():
+            if args.max_frames and rendered >= args.max_frames:
+                break
+            index, frame, t_frame = grabber.latest(last_index, timeout=0.2)
+            now = time.time()
+            if now - last_control > 0.5:
+                last_control = now
+                debug = bool(_read_json(control_path).get("debug", args.debug))
+                new_weights = None
+                if CONFIG_PATH.exists() and CONFIG_PATH.stat().st_mtime != config_mtime:
+                    config_mtime = CONFIG_PATH.stat().st_mtime
+                    fresh = _load_config()
+                    if not fixed_roi and get_roi(key, fresh) != state["roi"]:
+                        state["roi"] = get_roi(key, fresh)
+                        if client is not None:
+                            client.set_roi(state["roi"])
+                        print(f"[camera] work area {state['roi']}", flush=True)
+                    if follow_config and resolve_model_path(None, fresh) != detector.model_path:
+                        new_weights = resolve_model_path(None, fresh)
+                if reload_flag.exists():
+                    request = _read_json(reload_flag)
+                    reload_flag.unlink(missing_ok=True)
+                    new_weights = resolve_model_path(request.get("weights"), _load_config())
+                if new_weights is not None and new_weights != detector.model_path:
+                    if new_weights.exists():
+                        detector.request_swap(new_weights)
+                    else:
+                        print(f"[camera] reload skipped: {new_weights} not found", flush=True)
+                if detector.swapped is not None:
+                    model_name = detector.swapped.stem
+                    if client is not None:
+                        client.swap_model(detector.swapped)
+                    detector.swapped = None
+                if client is not None and requests_path.exists():
+                    request = _read_json(requests_path)
+                    requests_path.unlink(missing_ok=True)
+                    if request.get("source_key", key) == key:
+                        client.start_learning(int(request.get("keyframes", 8)))
+                        print(f"[camera] learning background for {client.learning_remaining} key frames", flush=True)
+            if frame is None or index == last_index:
+                if grabber.ended:
+                    print("[camera] source ended", flush=True)
+                    break
+                continue
+            last_index = index
+            t0 = time.perf_counter()
+            if args.record and index % args.record == 0:
+                cv2.imwrite(str(raw_dir / f"frame_{index:06d}.jpg"), frame)
+            tracked, det_index, det_time = detector.snapshot()
+            if det_time and now - det_time > 1.5:
+                tracked = []              # detector stalled (model swap): do not draw stale boxes
+            suppressed_tracks = client.suppressed_tracks if client else set()
+            roi_px = roi_pixels(state["roi"], frame.shape[1], frame.shape[0])
+            shown = [d for d in tracked if d["confidence"] >= conf]
+            outside = [d for d in shown if roi_px is not None and not centre_inside(d["bbox"], roi_px)]
+            shown = [d for d in shown if d not in outside]
+            visible = [d for d in shown if d["track_id"] is None or d["track_id"] not in suppressed_tracks]
+            hidden = [d for d in shown if d not in visible]
+            counts: dict[str, int] = {}
+            for det in visible:
+                counts[det["class_name"]] = counts.get(det["class_name"], 0) + 1
+            frame_times.append(time.perf_counter())
+            fps = (len(frame_times) - 1) / (frame_times[-1] - frame_times[0]) if len(frame_times) > 1 else 0.0
+
+            result = client.result if client else None
+            overlays = []
+            if result and now - result["time"] <= 3.0:
+                items = [o for o in result["objects"] if o["kind"] in {"suggestion", "novel"}]
+                overlays = follow_overlays(items, client.result_detections, tracked)
+                if debug:
+                    overlays += [dict(f, kind="fate") for f in result.get("fates") or []]
+            overlays += [dict(d, kind="outside") for d in outside]
+            if debug:
+                overlays += [dict(d, kind="suppressed") for d in hidden]
+            info = None
+            if detector.state != "running":
+                info = detector.error or "loading model…"
+            elif client is not None:
+                if client.state in ("starting", "loading"):
+                    info = "loading analysis…"
+                elif client.state == "error":
+                    info = f"analysis error: {client.error}"
+                elif client.learning_remaining > 0:
+                    info = f"LEARNING BACKGROUND ({client.learning_remaining} key frames left)"
+                else:
+                    n_novel = sum(o["kind"] == "novel" for o in overlays)
+                    n_sugg = sum(o["kind"] == "suggestion" for o in overlays)
+                    surfaced = len(result["surfaced_clusters"]) if result else 0
+                    info = f"? {n_novel}  suggested {n_sugg}  hidden {len(hidden)}" + (f"  NEW PART x{surfaced}" if surfaced else "")
+            t_draw = time.perf_counter()
+            annotated = draw(frame, visible, counts, fps, model_name + (" PREVIEW (not deployed)" if preview else ""),
+                             stale=det_index != index, overlays=overlays,
+                             info=info, roi_px=roi_px)
+            t_enc = time.perf_counter()
+            ok, jpg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, quality])
+            t_pub = time.perf_counter()
+            if ok:
+                data = jpg.tobytes()
+                hub.publish(data)
+            prof.add("frame", "draw", 1000 * (t_enc - t_draw))
+            prof.add("frame", "JPEG encode", 1000 * (t_pub - t_enc))
+            prof.add("frame", "JPEG size (KB)", len(jpg) / 1024 if ok else 0)
+            if rendered == 0:
+                prof.mark("first frame published (stream)")
+            if visible:
+                prof.mark("first frame with detections published", once=True)
+            rendered += 1
+            if ok and now - last_files >= file_interval:   # fallback + Freeze frame / work-area drawing
+                last_files = now
+                atomic_write_bytes(latest / "frame.jpg", data)
+                atomic_write_json(latest / "detections.json", {
+                    "frame": index, "detected_at_frame": det_index, "time": now,
+                    "width": int(frame.shape[1]), "height": int(frame.shape[0]), "counts": counts,
+                    "detections": visible, "suppressed": hidden, "outside_roi": outside,
+                    "overlays": [o for o in overlays if o["kind"] != "fate"]})
+                prof.add("frame", "file fallback write (throttled)", 1000 * (time.perf_counter() - t_pub))
+            if now - last_status >= 0.5 or rendered == 1:
+                last_status = now
+                status = {
+                    "running": True, "pid": os.getpid(), "time": now, "started": started,
+                    "source": str(args.source), "source_kind": source.kind, "session": session,
+                    "model": str(detector.model_path.relative_to(PROJECT_ROOT) if detector.model_path.is_relative_to(PROJECT_ROOT) else detector.model_path),
+                    "model_name": model_name, "device": detector.device, "imgsz": imgsz, "conf": conf,
+                    "state": detector.state, "error": detector.error,
+                    "fps": round(fps, 2), "capture_fps": round(grabber.fps, 2), "detect_fps": round(detector.fps, 2),
+                    "detect_ms": round(float(np.mean(detector.track_ms)) if detector.track_ms else 0.0, 1),
+                    "detect_every": 1, "frame_count": rendered, "detect_count": detector.detect_count,
+                    "counts": counts, "hidden": len(hidden), "outside_roi": len(outside), "debug": debug,
+                    "source_key": key, "work_area": state["roi"], "pipeline": "threaded",
+                    "preview": preview,
+                    "stream_url": server.url if server else None, "stream_clients": hub.clients,
+                    "recording": str(raw_dir) if args.record else None}
+                if client is not None:
+                    status["analysis"] = {
+                        "mode": "process", "state": client.state, "error": client.error, "ready_s": client.ready_s,
+                        "video": client.video or camera_video_name(session), "interval_s": interval,
+                        "blur": None if keyinfo["blur"] is None else round(keyinfo["blur"], 3),
+                        "blur_threshold": round(blur_gate.threshold, 3), "blur_auto": blur_gate.fixed is None,
+                        "blur_percentiles": blur_gate.percentiles(),
+                        **client.stats, "skipped_blur": keyinfo["skipped_blur"],
+                        "submitted": client.submitted, "queue_dropped": client.jobs.dropped,
+                        "keyframe_reasons": dict(policy.reasons), "scene_diff": round(policy.last_diff, 2),
+                        "surfaced_clusters": result["surfaced_clusters"] if result else [],
+                        "pending_clusters": result["pending_clusters"] if result else 0,
+                        "last_keyframe": result["frame_idx"] if result else None,
+                        "background": {"features": client.background_features,
+                                       "learning_remaining": client.learning_remaining,
+                                       "learned": client.learned, "suppressed_detections": client.bg_suppressed}}
+                hub.set_status(status)
+                atomic_write_json(latest / "status.json", status)
+            prof.add("frame", "render loop total", 1000 * (time.perf_counter() - t0))
+            if len(frame_times) > 1:
+                prof.add("frame", "display interval (1/fps)", 1000 * (frame_times[-1] - frame_times[-2]))
+            if prof.enabled and now - last_dump > 2:
+                prof.info.update(frames=rendered, fps=round(fps, 2), capture_fps=round(grabber.fps, 2),
+                                 detect_fps=round(detector.fps, 2), stream_clients=hub.clients,
+                                 analysis_state=client.state if client else None,
+                                 analysis_ready_s=client.ready_s if client else None,
+                                 analysis_stats=dict(client.stats) if client else {})
+                if client is not None and client.ready_s is not None:
+                    prof.mark("analysis ready (reported by the analysis process)", once=True)
+                if result is not None:
+                    prof.mark("first key frame result received", once=True)
+                prof.dump(profile_path)
+                last_dump = now
+    except KeyboardInterrupt:
+        pass
+    finally:
+        grabber.stop()
+        detector.stop()
+        if client is not None:
+            client.stop()
+        detector.join(timeout=5)
+        source.release()
+        if server is not None:
+            server.close()
+        stop_flag.unlink(missing_ok=True)
+        status = _read_json(latest / "status.json") or status
+        status.update({"running": False, "stopped": time.time(), "frame_count": rendered,
+                       "detect_count": detector.detect_count})
+        if client is not None:
+            status.setdefault("analysis", {}).update(client.stats)
+            status["analysis"]["state"] = client.state
+        atomic_write_json(latest / "status.json", status)
+        total = time.time() - started
+        line = (f"[camera] stopped after {rendered} frames, {detector.detect_count} detections, "
+                f"{rendered / total if total else 0:.1f} fps average")
+        if client is not None:
+            line += (f"; {client.stats.get('analyses', 0)} key frames analysed, "
+                     f"{client.stats.get('avg_ms', 0):.0f} ms average, {keyinfo['skipped_blur']} skipped (blur), "
+                     f"{client.jobs.dropped} dropped (newer key frame)")
+        print(line, flush=True)
+        if prof.enabled:
+            prof.info.update(frames=rendered, run_s=round(total, 1),
+                             average_fps=round(rendered / total, 2) if total else 0)
+            blur = list(prof.samples.get("blur", {}).get("score", []))
+            if blur:
+                prof.info["blur_percentiles (p5,p25,p50,p75,p95)"] = [round(float(v), 3) for v in np.percentile(blur, [5, 25, 50, 75, 95])]
+            prof.info["blur_threshold_final"] = round(blur_gate.threshold, 3)
+            prof.dump(profile_path)
+            print(prof.report(), flush=True)
+    return 0
+
+
+def camera_video_name(session: str) -> str:
+    from core.live import camera_video
+    return camera_video(session)
 
 
 def _read_json(path: Path) -> dict:
@@ -930,13 +1663,20 @@ def _read_json(path: Path) -> dict:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", default="0", help="webcam index, video file, image folder, or RTSP/HTTP URL")
-    parser.add_argument("--weights", help="default: config current_model")
+    parser.add_argument("--weights", help="default: config current_model. Another model (e.g. a gated candidate) runs "
+                                          "as a PREVIEW for a visual check: nothing is deployed, config is not changed")
     parser.add_argument("--device", help="default: config device (mps if available)")
     parser.add_argument("--imgsz", type=int, help="default: config live_imgsz")
     parser.add_argument("--conf", type=float, help="display confidence (default: config live_conf)")
     parser.add_argument("--detect-every", type=int, help="run detection every N frames (0 = auto; default config)")
-    parser.add_argument("--analysis", choices=["thread", "sync", "off"],
-                        help="key-frame novelty analysis: background thread (default), inline (tests), or off")
+    parser.add_argument("--analysis", choices=["process", "thread", "sync", "off"],
+                        help="key-frame novelty analysis: own process (threaded pipeline, default), background "
+                             "thread / inline (sequential pipeline; sync for tests), or off")
+    parser.add_argument("--pipeline", choices=["auto", "threaded", "sequential"], default="auto",
+                        help="threaded: capture / YOLO / render threads + MJPEG stream (default for cameras and "
+                             "URLs); sequential: one loop (files, tests)")
+    parser.add_argument("--port", type=int, help="MJPEG stream port on 127.0.0.1 (default config live_stream_port; "
+                                                 "0 = any free port, -1 = off)")
     parser.add_argument("--analyze-every", type=float, help="seconds between key frames (default config live_analyze_every)")
     parser.add_argument("--debug", action="store_true", help="draw hidden (suppressed) detections greyed")
     parser.add_argument("--roi", help="work area x1,y1,x2,y2 normalised 0..1 (default: config live_roi for this source)")
@@ -949,11 +1689,14 @@ def parse_args(argv=None):
     parser.add_argument("--max-fps", type=float, default=0, help="pace files/folders (0 = as fast as possible)")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--blur-threshold", type=float, help="key-frame blur gate (default config live_blur_threshold)")
+    parser.add_argument("--profile", action="store_true",
+                        help="measure startup, per-frame and per-key-frame timings -> <out>/profile/worker.json")
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
-    return run(parse_args(argv), load_config())
+    return run(parse_args(argv), load_config(resolve_device=False))   # device "auto" is resolved lazily
 
 
 if __name__ == "__main__":

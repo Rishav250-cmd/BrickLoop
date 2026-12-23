@@ -140,6 +140,39 @@ def _numbered(image_path: str, objects: list) -> object:
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
+def _render_label_conflicts(connection, config) -> None:
+    """Gate label conflicts: an old-class label the base model exported (e.g. v4's beam_1x5_yellow on a pen) where
+    the candidate says a new class. The gate leaves them out of both classes' scores until answered here."""
+    from core.live_testset import answer_label_conflict, pending_label_conflicts
+
+    conflicts = pending_label_conflicts(connection)
+    if not conflicts:
+        return
+    with st.expander(f"Label conflicts from the gate: {len(conflicts)} object(s) to check", expanded=True):
+        st.caption("The exported test label came from the base model, the candidate says a new class. Which is right? "
+                   "The answer goes to one key frame and is propagated along its track (human test frames are each "
+                   "answered); rerun the gate afterwards.")
+        for n, c in enumerate(conflicts):
+            st.markdown(f"**{c['session']}** · label **{c['label']}** (base model) · candidate: "
+                        f"**{', '.join(c['candidates'])}** · {len(c['detection_ids'])} of {c['objects']} objects open")
+            for sheet in c["sheets"][:1]:
+                if sheet and Path(sheet).is_file():
+                    st.image(sheet, width="stretch")
+            choices = c["candidates"] + [c["label"]]
+            cols = st.columns(len(choices) + 1)
+            answer = None
+            for k, name in enumerate(choices):
+                if cols[k].button(f"It is {name}", key=f"conflict_{n}_{k}", type="primary" if k == 0 else "secondary"):
+                    answer = ("class", name)
+            if cols[-1].button("Not a part", key=f"conflict_{n}_none"):
+                answer = ("none", None)
+            if answer:
+                count = answer_label_conflict(connection, c["detection_ids"], answer[1], config=config)
+                _after_action(connection, f"{c['session']}: {count} detection(s) answered as "
+                                          f"{answer[1] or 'not a part'}; rerun the gate.")
+            st.divider()
+
+
 def render(connection, config) -> None:
     from train.live_dataset import frame_objects
 
@@ -148,6 +181,7 @@ def render(connection, config) -> None:
     stamp = _pending_stamp(connection, config)
     with st.spinner("Counting test instances…"):
         progress = _progress(*_cfg_paths(config), stamp)
+    _render_label_conflicts(connection, config)
     needy = _render_progress(progress)
     _render_block_moves(connection, config, progress, stamp)
     message = st.session_state.pop("camera_message", None)

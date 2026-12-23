@@ -266,3 +266,90 @@ def release_dataset(con: sqlite3.Connection, dataset_dir: Path) -> int:
     manifest["released"] = True
     manifest_path.write_text(json.dumps(manifest, indent=2))
     return len(ids)
+
+
+# ---------------------------------------------------------------- label conflicts (gate)
+def _answered(con: sqlite3.Connection, detection_ids) -> set[int]:
+    """Detections that have a human / propagated label or a (propagated) "Not a part" answer."""
+    ids = [int(i) for i in detection_ids]
+    if not ids:
+        return set()
+    marks = ",".join("?" * len(ids))
+    rows = con.execute(f"""SELECT d.id FROM detection d WHERE d.id IN ({marks}) AND (
+            EXISTS(SELECT 1 FROM label l WHERE l.detection_id=d.id AND (l.verified=1 OR l.source='propagated'))
+            OR EXISTS(SELECT 1 FROM correction k WHERE k.detection_id=d.id AND k.undone=0 AND k.kind='not-a-part')
+            OR EXISTS(SELECT 1 FROM propagated_background b WHERE b.detection_id=d.id) OR d.deleted=1)""", ids)
+    return {int(r[0]) for r in rows}
+
+
+def pending_label_conflicts(con: sqlite3.Connection, gate_dir: str | Path | None = None) -> list[dict]:
+    """Label conflicts of the latest gate run of every model (data/gate/label_conflicts/model_<id>.json: an
+    old-class label that the base model exported, where the candidate predicts a new class), merged per object
+    (overlapping detection ids), without the objects answered since. Each: session, label, candidates, pending
+    detection ids, sheets, models."""
+    gate_dir = Path(gate_dir or Path(__file__).resolve().parents[1] / "data/gate")
+    merged: list[dict] = []
+    for path in sorted((gate_dir / "label_conflicts").glob("model_*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        for g in data.get("groups", []):
+            ids = set(g.get("detection_ids") or [])
+            if not ids:
+                continue
+            hit = next((m for m in merged if m["ids"] & ids), None)
+            if hit is None:
+                hit = {"ids": set(), "session": g["session"], "label": g["label"], "candidates": set(),
+                       "sheets": [], "models": set()}
+                merged.append(hit)
+            hit["ids"] |= ids
+            hit["candidates"].add(g["candidate"])
+            hit["sheets"].append(g.get("sheet"))
+            hit["models"].add(data.get("model_version"))
+    out = []
+    for m in merged:
+        pending = sorted(m["ids"] - _answered(con, m["ids"]))
+        if pending:
+            out.append({"session": m["session"], "label": m["label"], "candidates": sorted(m["candidates"]),
+                        "detection_ids": pending, "objects": len(m["ids"]), "sheets": [s for s in m["sheets"] if s],
+                        "models": sorted(x for x in m["models"] if x is not None)})
+    return out
+
+
+def answer_label_conflict(con: sqlite3.Connection, detection_ids, class_name: str | None,
+                          config: dict | None = None) -> int:
+    """The user's answer for one conflict group (one physical object): class_name, or None = "Not a part".
+    Answers one representative key frame of a provisional-test ('ptest') session and propagates it along its
+    track (one prototype, not one per near-duplicate frame); frames of the human test split ('test') get no
+    propagated labels, so each of them is answered directly. Returns the number of detections answered."""
+    from core import live
+    from core.corrections import confirm_detection
+    from core.propagation import propagate
+
+    config = config or load_config()
+    con.row_factory = sqlite3.Row
+    ids = [int(i) for i in detection_ids]
+    marks = ",".join("?" * len(ids)) or "NULL"
+    rows = con.execute(f"""SELECT d.id, d.class_id, d.source, f.split, f.session FROM detection d
+                           JOIN frame f ON f.id=d.frame_id WHERE d.id IN ({marks}) ORDER BY f.frame_idx""", ids).fetchall()
+    done = _answered(con, ids)
+    pending = [r for r in rows if int(r["id"]) not in done]
+    if not pending:
+        return 0
+    rep = next((r for r in pending if r["split"] == "ptest"), pending[0])
+    targets = [rep] + [r for r in pending if r["split"] == "test" and r["id"] != rep["id"]]
+    class_id = live.class_id_for(con, class_name) if class_name else None
+    for r in targets:
+        did = int(r["id"])
+        if class_id is None:
+            if r["class_id"] is not None and r["source"] == "model":
+                live.suppress_detection(con, did, config=config)
+            else:
+                live.not_a_part_proposal(con, did, config=config)
+        elif r["class_id"] == class_id:
+            confirm_detection(con, did, class_id, config=config)
+        else:
+            live.relabel(con, did, class_id=class_id, config=config)
+    propagate(con, sorted({r["session"] for r in rows if r["session"]}), config)
+    return len(targets)

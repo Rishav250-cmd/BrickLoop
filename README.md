@@ -332,7 +332,7 @@ python train/build_dataset.py --source live --classes yellow_cap,black_gear,red_
     --name live_gear1 --provisional-test --zip
 # Colab: notebooks/retrain_colab.ipynb (BASE v4.pt) -> data/weights/v5a.pt, v5b.pt
 python scripts/register_model.py --weights data/weights/v5a.pt --dataset data/retrain/live_gear1 --parent current
-python train/gate.py --test live+heldout --model data/weights/v5a.pt          # then v5b; PROVISIONAL PASS -> --approve
+python train/gate.py --model data/weights/v5a.pt --baseline data/weights/v4.pt   # then v5b; live gate (new classes by name); PROVISIONAL PASS -> --approve
 ```
 
 ### Architecture

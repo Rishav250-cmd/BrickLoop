@@ -58,6 +58,48 @@ def _confusion_fraction(matrix, new_i):
     return float(wrong/max(1,total))
 
 
+def model_class_names(weights) -> list[str]:
+    """Class names of a YOLO weights file, in id order (loads the checkpoint, not the GPU)."""
+    from ultralytics import YOLO
+    names=YOLO(str(weights)).names
+    return [str(names[i]) for i in sorted(names)] if isinstance(names,dict) else [str(n) for n in names]
+
+
+def new_class_names(candidate_names, baseline_names) -> list[str]:
+    """New classes = classes of the candidate that the baseline does not have, compared by NAME (never by id)."""
+    base=set(baseline_names)
+    return [n for n in candidate_names if n not in base]
+
+
+def choose_test(new_classes, manifest: dict|None) -> str:
+    """'live+heldout' when the candidate was trained on a live dataset or any new class is not one of the
+    original 8 (only the live test split has labels for it); 'heldout' only for the original blue-pin round."""
+    if (manifest or {}).get('source')=='live' or any(c not in NAMES for c in new_classes): return 'live+heldout'
+    if len(new_classes)!=1:
+        raise SystemExit(f'heldout gate needs exactly one new class among {NAMES}, got {new_classes or "none"} '
+                         '(candidate vs baseline, by name)')
+    return 'heldout'
+
+
+def dataset_name(metrics: dict) -> str:
+    reg=(metrics or {}).get('registration') or {}
+    snap=reg.get('dataset_snapshot') or Path(reg.get('dataset_manifest') or '').parent.as_posix()
+    return Path(snap).name if snap and snap!='.' else '?'
+
+
+def stability_key_for(new_classes, dataset: str) -> str:
+    """Stability is counted per (new-class set, training dataset): retrains of an earlier round never count."""
+    return ','.join(sorted(new_classes))+'@'+str(dataset)
+
+
+def row_stability_key(metrics: dict) -> str|None:
+    d=(metrics or {}).get('decision') or {}
+    if not d: return None
+    if d.get('stability_key'): return d['stability_key']
+    classes=d.get('new_classes') or [d.get('new_class',NEW_CLASS)]       # rows gated before the key existed
+    return stability_key_for(classes,dataset_name(metrics))
+
+
 def gate_decision(candidate, baseline, consecutive=2, prior_passes=0, new_class=NEW_CLASS,
                   min_precision=.95, min_recall=.95, max_drop=.02, max_confusion=.02):
     reasons=[]; new=candidate[new_class]
@@ -81,15 +123,20 @@ def gate_decision(candidate, baseline, consecutive=2, prior_passes=0, new_class=
             'confusion':frac,'old_classes_checked':old_checked,'reasons':reasons}
 
 
-def prior_consecutive_passes(connection, row_id, new_class=NEW_CLASS) -> int:
-    """Consecutive metric passes (decision.current_pass) of the gated candidates for new_class
-    registered before row_id, newest first. A result that failed only on stability is a metric pass;
-    any metric failure ends the run. Rows never gated (baseline, M0, ungated) are skipped."""
+def prior_consecutive_passes(connection, row_id, new_class=NEW_CLASS, key: str|None=None) -> int:
+    """Consecutive metric passes (decision.current_pass) of the gated candidates registered before row_id,
+    newest first, with the same stability key (new-class set + training dataset; legacy callers: new_class
+    only). A result that failed only on stability is a metric pass; any metric failure ends the run. Rows
+    never gated or gated for another round are skipped."""
     n=0
     for _,raw in connection.execute('SELECT id,metrics_json FROM model_version WHERE id<? ORDER BY id DESC',(row_id,)):
-        try: d=json.loads(raw or '{}').get('decision')
-        except json.JSONDecodeError: d=None
-        if not d or d.get('new_class',NEW_CLASS)!=new_class: continue
+        try: m=json.loads(raw or '{}')
+        except json.JSONDecodeError: continue
+        d=m.get('decision')
+        if not d: continue
+        if key is not None:
+            if row_stability_key(m)!=key: continue
+        elif d.get('new_class',NEW_CLASS)!=new_class: continue
         if not d.get('current_pass'): break
         n+=1
     return n
@@ -239,43 +286,70 @@ def _dataset_data_rule(weights_path, con):
     return check_data_rule(dict(per))
 
 
+def _registered(con, model_path):
+    row=con.execute('select id,metrics_json from model_version where weights_path=? order by id desc limit 1',(model_path,)).fetchone()
+    if not row: raise SystemExit('Candidate weights must be registered as a model_version before gating (scripts/register_model.py)')
+    metrics=json.loads(row[1] or '{}'); reg=metrics.get('registration') or {}
+    mp=Path(reg.get('dataset_manifest') or '')
+    manifest=json.loads(mp.read_text()) if mp.is_file() else None
+    return row[0],metrics,manifest
+
+
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--model',required=True); p.add_argument('--baseline',default=None); p.add_argument('--test',choices=['heldout','live+heldout'],default='heldout'); p.add_argument('--test-dir',default=None); p.add_argument('--heldout-limit',type=int,default=None); p.add_argument('--device',default='mps'); p.add_argument('--imgsz',type=int,default=960); p.add_argument('--config',default='config.yaml'); p.add_argument('--db'); p.add_argument('--consecutive',type=int); p.add_argument('--approve',action='store_true',help='live: deploy a PROVISIONAL pass'); a=p.parse_args()
+    p=argparse.ArgumentParser(description='Promotion gate. New classes = candidate classes missing from the baseline (by name).')
+    p.add_argument('--model',required=True); p.add_argument('--baseline',default=None,
+        help='default: the base model of the candidate\'s dataset (live) / required for the original heldout round')
+    p.add_argument('--test',choices=['auto','heldout','live+heldout'],default='auto',
+        help='auto (default): live+heldout for live datasets or new classes outside the original 8, else heldout')
+    p.add_argument('--test-dir',default=None); p.add_argument('--heldout-limit',type=int,default=None); p.add_argument('--device',default='mps'); p.add_argument('--imgsz',type=int,default=960); p.add_argument('--config',default='config.yaml'); p.add_argument('--db'); p.add_argument('--consecutive',type=int); p.add_argument('--approve',action='store_true',help='live: deploy a PROVISIONAL pass')
+    p.add_argument('--unseen-per-session',type=int,default=100,help='live: key frames per camera session NOT in the dataset '
+                   'for the old-class check against the baseline detections (0 = off)'); a=p.parse_args()
     cfg=load_config(a.config); db=Path(a.db or cfg['db_path']); consecutive=a.consecutive or cfg.get('gate_consecutive',2)
-    if a.test=='live+heldout':
+    db=db if db.is_absolute() else ROOT/db
+    model_path=str(Path(a.model).resolve())
+    con=sqlite3.connect(db); con.row_factory=sqlite3.Row
+    row_id,stored,manifest=_registered(con,model_path)
+    baseline=a.baseline or (manifest or {}).get('base_model')
+    if baseline is None: p.error('--baseline is required (the candidate\'s dataset names no base model)')
+    baseline=str(Path(baseline) if Path(baseline).is_absolute() else ROOT/baseline)
+    new_classes=new_class_names(model_class_names(model_path),model_class_names(baseline))
+    test=choose_test(new_classes,manifest) if a.test=='auto' else a.test
+    if test=='heldout' and ((manifest or {}).get('source')=='live' or any(c not in NAMES for c in new_classes)):
+        raise SystemExit(f'--test heldout cannot judge new classes {new_classes}: the 193 video frames have no labels for them. '
+                         'Use --test live+heldout (the default).')
+    print(f'new classes (candidate vs {Path(baseline).name}, by name): {", ".join(new_classes) or "none"} -> test {test}')
+    if test=='live+heldout':
+        con.close()
         from train.gate_live import run
         cfg_file=Path(a.config); cfg_file=cfg_file if cfg_file.is_absolute() else ROOT/cfg_file
-        db=db if db.is_absolute() else ROOT/db
-        run(a.model,a.baseline,db,cfg_file,a.test_dir,a.device,a.imgsz,consecutive,a.heldout_limit,cfg=cfg,approve_pass=a.approve,
+        run(a.model,baseline,db,cfg_file,a.test_dir,a.device,a.imgsz,consecutive,a.heldout_limit,cfg=cfg,approve_pass=a.approve,unseen_per_session=a.unseen_per_session,
             thresholds=dict(min_precision=cfg.get('gate_new_precision',.95),min_recall=cfg.get('gate_new_recall',.95),
                             max_drop=cfg.get('gate_old_max_drop',.02),max_confusion=cfg.get('gate_max_confusion',.02)))
         return
-    if a.baseline is None: p.error('--baseline is required for --test heldout')
-    model_path=str(Path(a.model).resolve())
-    con=sqlite3.connect(db); con.row_factory=sqlite3.Row; row=con.execute('select id from model_version where weights_path=? order by id desc limit 1',(model_path,)).fetchone()
-    if not row: raise RuntimeError('Candidate weights must be registered as a model_version before gating')
+    new_class=new_classes[0]
     datasets=[Path(x) for x in cfg['datasets']]
-    candidate=evaluate(a.model,a.device,a.imgsz,datasets); baseline=evaluate(a.baseline,a.device,a.imgsz,datasets)
-    prior=prior_consecutive_passes(con,row['id'])
-    decision=gate_decision(candidate,baseline,consecutive,prior,
+    candidate=evaluate(a.model,a.device,a.imgsz,datasets); baseline_m=evaluate(baseline,a.device,a.imgsz,datasets)
+    key=stability_key_for([new_class],dataset_name(stored))
+    prior=prior_consecutive_passes(con,row_id,key=key)
+    decision=gate_decision(candidate,baseline_m,consecutive,prior,new_class=new_class,
                            min_precision=cfg.get('gate_new_precision',.95),min_recall=cfg.get('gate_new_recall',.95),
                            max_drop=cfg.get('gate_old_max_drop',.02),max_confusion=cfg.get('gate_max_confusion',.02))
+    decision['stability_key']=key; decision['new_classes']=[new_class]
     data_rule=_dataset_data_rule(model_path,con)
     if data_rule is not None and not data_rule['passed']:
         decision['passed']=False; decision['current_pass']=False; decision['stability_count']=0
         decision['reasons'].append('data rule: '+'; '.join(data_rule['reasons']))
-    prev=json.loads(con.execute('select metrics_json from model_version where id=?',(row['id'],)).fetchone()[0] or '{}')
-    registration=prev.get('registration') or {k:v for k,v in prev.items() if k not in ('candidate','baseline','decision','data_rule')}
-    metrics={'registration':registration,'candidate':candidate,'baseline':baseline,'decision':decision,'data_rule':data_rule}; conf=np.asarray(candidate['_confusion'])
-    gate_dir=ROOT/'data/gate'; gate_dir.mkdir(parents=True,exist_ok=True); png=gate_dir/f"model_{row['id']}_confusion.png"
+    registration=stored.get('registration') or {k:v for k,v in stored.items() if k not in ('candidate','baseline','decision','data_rule')}
+    metrics={'registration':registration,'candidate':candidate,'baseline':baseline_m,'decision':decision,'data_rule':data_rule}; conf=np.asarray(candidate['_confusion'])
+    gate_dir=ROOT/'data/gate'; gate_dir.mkdir(parents=True,exist_ok=True); png=gate_dir/f"model_{row_id}_confusion.png"
     import matplotlib.pyplot as plt
     fig,ax=plt.subplots(figsize=(9,7)); ax.imshow(conf,cmap='Blues')
     for (i,j),v in np.ndenumerate(conf):
         if v: ax.text(j,i,str(v),ha='center',va='center',fontsize=7)
     ax.set_xticks(range(9),NAMES+['miss']); ax.set_yticks(range(9),NAMES+['false positive']); ax.set_xlabel('predicted'); ax.set_ylabel('ground truth'); ax.tick_params(axis='x',rotation=65); fig.tight_layout(); fig.savefig(png,dpi=150); plt.close(fig)
-    con.execute('update model_version set metrics_json=?,gate_result=? where id=?',(json.dumps(metrics),('pass' if decision['passed'] else 'fail')+': '+json.dumps(decision['reasons']),row['id'])); con.commit()
-    (gate_dir/f"model_{row['id']}_report.json").write_text(json.dumps(metrics,indent=2))
-    print(format_report(candidate,baseline,decision,data_rule)); print(f'Confusion matrix: {png}')
+    con.execute('update model_version set metrics_json=?,gate_result=? where id=?',(json.dumps(metrics),('pass' if decision['passed'] else 'fail')+': '+json.dumps(decision['reasons']),row_id)); con.commit()
+    (gate_dir/f"model_{row_id}_report.json").write_text(json.dumps(metrics,indent=2))
+    print(format_report(candidate,baseline_m,decision,data_rule)); print(f'Confusion matrix: {png}')
     if decision['passed']:
         extra=[]; promoted_in=[str(db)]
         src=Path(((metrics.get('registration') or {}).get('dataset_manifest')) or '')
@@ -284,7 +358,7 @@ def main():
             if sdb.is_file() and sdb.resolve()!=db.resolve():
                 extra.append(sqlite3.connect(sdb)); promoted_in.append(str(sdb))
         cfg_file=Path(a.config); cfg_file=cfg_file if cfg_file.is_absolute() else ROOT/cfg_file
-        weights=promote(con,row['id'],candidate,extra_dbs=extra,config_path=cfg_file)
-        print(f"PROMOTED: {NEW_CLASS} -> AUTO in {' and '.join(promoted_in)}; "
-              f"model_version {row['id']} deployed; current_model = {weights}")
+        weights=promote(con,row_id,candidate,new_class=new_class,extra_dbs=extra,config_path=cfg_file)
+        print(f"PROMOTED: {new_class} -> AUTO in {' and '.join(promoted_in)}; "
+              f"model_version {row_id} deployed; current_model = {weights}")
 if __name__=='__main__': main()
