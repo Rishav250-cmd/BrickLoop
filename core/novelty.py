@@ -132,6 +132,8 @@ class NoveltyDetector:
     def _cluster_status(self, cluster: dict) -> str:
         if cluster.get("status") in {"labelled", "ignored"}:
             return cluster["status"]
+        if cluster.get("forced_asked"):   # live belt stop opened the question (core/belt_supervisor.py)
+            return "asked"
         enough_members = int(cluster.get("n_members", 0)) >= int(self.config["min_cluster_members"])
         enough_frames = len(set(cluster.get("frame_indices", []))) >= int(self.config["min_cluster_keyframes"])
         vectors = np.asarray(cluster.get("member_embeddings", []), dtype=np.float32)

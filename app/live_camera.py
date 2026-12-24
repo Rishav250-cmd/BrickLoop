@@ -604,6 +604,170 @@ def _render_why(frozen: dict) -> None:
                f"chosen because: {frozen.get('reason') or '—'} · {len(frozen.get('fates') or [])} proposals in total")
 
 
+# ---------------------------------------------------------------- belt (core/belt_supervisor.py)
+DRIVE_NOTE = "Drive shows External fault: press STOP/RST, then Resume here, then RUN on the drive."
+
+
+def _belt_status() -> tuple[dict, bool]:
+    """(belt/status.json, worker alive and writing it)."""
+    status = live.read_json(LIVE_DIR / "belt" / "status.json")
+    alive = bool(status) and status.get("worker_running", True) and time.time() - float(status.get("time", 0)) <= 3 \
+        and _worker_pid() is not None
+    return status, alive
+
+
+def _belt_command(cmd: str, force: bool = False) -> None:
+    from core.belt_supervisor import send_command
+
+    send_command(LIVE_DIR, cmd, force)
+
+
+def _ago(t) -> str:
+    if not t:
+        return "—"
+    s = max(0.0, time.time() - float(t))
+    return f"{s:.0f} s ago" if s < 120 else f"{s / 60:.0f} min ago"
+
+
+def _belt_panel(config):
+    """Belt status + Stop / Resume, refreshed every second; one full rerun when a new stop question appears."""
+    from core.belt_supervisor import belt_config
+
+    status, alive = _belt_status()
+    enabled = belt_config(config)["enabled"]
+    if not enabled and not alive:
+        st.caption("Belt control off (config.yaml `belt.enabled: false`). With it on, the camera worker stops the "
+                   "conveyor when a new part enters the work area.")
+        return
+    question = status.get("question") if alive else None
+    seen = st.session_state.get("belt_seen_question")
+    if question and question.get("n") != seen:
+        st.session_state["belt_seen_question"] = question.get("n")
+        st.rerun(scope="app")                       # show the red banner with its form
+    with st.container(border=True):
+        a, b, c, d = st.columns([2, 3, 1, 1])
+        state = status.get("state", "STOPPED") if alive else "STOPPED"
+        if state == "RUNNING":
+            a.success("Belt **RUNNING**")
+        else:
+            a.error("Belt **STOPPED**")
+        if not alive:
+            b.caption("camera worker not running: no heartbeats, the ESP keeps the belt stopped")
+        else:
+            b.caption(f"{status.get('reason', '')} · {_ago(status.get('since'))}")
+            esp = "simulated" if status.get("simulated") else ("yes" if status.get("connected") else "**no**")
+            interval = status.get("keyframe_interval_s")
+            b.caption(f"ESP connected: {esp}" + (f" ({status.get('port')})" if status.get("port") else "")
+                      + f" · heartbeats {status.get('heartbeats', 0)} · rule `{status.get('stop_on')}`"
+                      + (f" · key frame every {interval:.2f} s" if interval else "")
+                      + ("" if status.get("frame_ok") and status.get("analysis_ok") else
+                         f" · ⚠ {status.get('why') or 'frames not processed'}"))
+            if status.get("error"):
+                b.error(status["error"])
+        if c.button("Stop", key="belt_stop", disabled=not alive or state != "RUNNING", width="stretch"):
+            _belt_command("stop")
+        unanswered = bool(question) and not status.get("answered")
+        if d.button("Resume", key="belt_resume", type="primary", width="stretch",
+                    disabled=not alive or state == "RUNNING" or unanswered,
+                    help="Allowed after the new-part question is answered. " + DRIVE_NOTE):
+            _belt_command("resume")
+        if alive and state != "RUNNING":
+            st.caption(DRIVE_NOTE)
+        refusal = status.get("last_refusal")
+        if alive and refusal and time.time() - float(refusal.get("time", 0)) < 30:
+            st.warning(f"Resume refused: {refusal['why']}")
+
+
+def _render_belt_question(connection, config):
+    """Red banner after a new-part stop: crop, frozen frame, Label it / Not a part / Relabel, Resume anyway."""
+    status, alive = _belt_status()
+    q = status.get("question") if alive else None
+    if not q:
+        return
+    from core.belt_supervisor import question_answered
+
+    answered = question_answered(connection, q)
+    names, labels = _classes(connection)
+    with st.container(border=True):
+        if answered:
+            st.success("New part answered: press **Resume** (then RUN on the drive). " + DRIVE_NOTE)
+        else:
+            st.error("### 🛑 Belt stopped – new part found")
+        first = f"{q['latency_ms']:.0f} ms" if q.get("latency_ms") is not None else "—"
+        st.caption(f"stop #{q.get('n')} · {q.get('kind')}" + (f" · cluster {q['cluster_id']}" if q.get("cluster_id") else "")
+                   + f" · track {q.get('track_id')} · {q.get('sightings')} sightings · key frame {q.get('frame_idx')}"
+                   + f" · **part in work area → stop command: {first}** (first sighting; it may have entered up to "
+                     "one key-frame interval earlier)")
+        left, right = st.columns([1, 3])
+        if q.get("crop_path") and Path(q["crop_path"]).exists():
+            left.image(q["crop_path"], caption="the part", width="stretch")
+        if q.get("frame_path") and Path(q["frame_path"]).exists():
+            right.image(q["frame_path"], caption="frozen trigger frame", width="stretch")
+        if answered:
+            return
+        did, cid, video = q.get("detection_id"), q.get("cluster_id"), q.get("video")
+        with st.form(f"belt_question_{q.get('n')}"):
+            a, b = st.columns(2)
+            choice, new_name = _class_choice(a, f"belt_q_{q.get('n')}", sorted(names), q.get("class_name"))
+            b.caption("Label it = the whole new-part cluster (every sighting) · Relabel = only this object · "
+                      "Not a part = it never stops the belt again")
+            c1, c2, c3 = st.columns(3)
+            label_click = c1.form_submit_button("Label it", type="primary", disabled=cid is None and did is None)
+            ignore_click = c2.form_submit_button("Not a part", disabled=cid is None and did is None)
+            relabel_click = c3.form_submit_button("Relabel", disabled=did is None)
+        try:
+            if label_click:
+                if cid is not None:
+                    if choice == NEW_CLASS:
+                        result = label_cluster(connection, cid, video, new_class_name=new_name, config=config)
+                    else:
+                        result = label_cluster(connection, cid, video, class_id=names[choice], config=config)
+                    _after_action(connection, f"Cluster {cid}: verified {result['n_items']} detections, added "
+                                              f"{result.get('prototypes_added', 0)} prototypes. Now Resume.")
+                else:
+                    class_id = _resolve_class(connection, choice, new_name)
+                    live.relabel(connection, did, class_id=class_id, config=config)
+                    _after_action(connection, f"Labelled as {labels.get(class_id) or new_name}. Now Resume.")
+            elif ignore_click:
+                if cid is not None:
+                    result = ignore_cluster(connection, cid, video, config=config)
+                    _after_action(connection, f"Cluster {cid} is not a part ({result['n_items']} sightings). Now Resume.")
+                elif q.get("kind") == "low_confidence":
+                    live.suppress_detection(connection, did, config=config)
+                    _after_action(connection, "Not a part: similar detections are hidden. Now Resume.")
+                else:
+                    live.not_a_part_proposal(connection, did, config=config)
+                    _after_action(connection, "Not a part. Now Resume.")
+            elif relabel_click:
+                class_id = _resolve_class(connection, choice, new_name)
+                live.relabel(connection, did, class_id=class_id, config=config)
+                _after_action(connection, f"Relabelled as {labels.get(class_id) or new_name}. Now Resume.")
+        except ValueError as error:
+            st.error(str(error))
+        if st.button("Resume anyway (logged)", key=f"belt_force_{q.get('n')}",
+                     help="Resume without answering; the event is logged. " + DRIVE_NOTE):
+            _belt_command("resume", force=True)
+            st.session_state["camera_message"] = "Resume anyway sent (logged). " + DRIVE_NOTE
+            st.rerun()
+
+
+def _render_stop_history(connection):
+    from core.belt_supervisor import ensure_belt_table
+
+    ensure_belt_table(connection)
+    rows = connection.execute(
+        """SELECT time, event, reason, cluster_id, track_id, latency_ms, forced, model_version FROM belt_event
+           WHERE event != 'start' ORDER BY id DESC LIMIT 15""").fetchall()
+    with st.expander(f"Stop history ({connection.execute('SELECT COUNT(*) FROM belt_event WHERE event=?', ('stop',)).fetchone()[0]} stops)"):
+        if not rows:
+            st.caption("no belt events yet")
+            return
+        st.dataframe([{"time": r["time"][11:19], "event": r["event"] + (" (anyway)" if r["forced"] and r["event"] == "resume" else ""),
+                       "reason": r["reason"], "cluster": r["cluster_id"], "track": r["track_id"],
+                       "entered→stop ms": r["latency_ms"], "model": r["model_version"]} for r in rows],
+                     hide_index=True, width="stretch")
+
+
 # ---------------------------------------------------------------- tab
 def _render_work_area(connection, config, source: str, pid: int | None, status: dict):
     """Work area (ROI) per source in config live_roi, and the learned background of the source."""
@@ -787,6 +951,9 @@ def render(connection, config):
                "the prototype memory and the worker picks them up on the next key frame.")
     st.fragment(_live_panel)(connection, config)
     pid = _worker_pid()
+    st.fragment(run_every=1.0 if pid is not None else None)(_belt_panel)(config)
+    _render_belt_question(connection, config)
+    _render_stop_history(connection)
     source = str(st.session_state.get("camera_source", "0")).strip()
     _render_work_area(connection, config, source, pid, live.read_json(LIVE_DIR / "latest" / "status.json"))
 

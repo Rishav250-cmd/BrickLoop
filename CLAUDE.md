@@ -33,6 +33,8 @@ embeddings, FAISS prototype memory, SQLite, Streamlit, PyTorch (MPS locally, CUD
 - `app/dashboard.py` — Streamlit dashboard; `app/live_camera.py` — its "Live camera" tab.
   `core/camera_worker.py` — live camera worker process (tracking + key-frame novelty thread);
   `core/live.py` — live actions (suppression, relabel to new name, missed part, splits); colours in `core/colors.py`.
+  `core/belt_controller.py` (ESP8266 relay, `SimBeltController`) + `core/belt_supervisor.py` (stop rule, freeze list,
+  watchdog, belt_event log) — conveyor stop on a new part (docs/live_camera.md section 6).
 - `train/` — build_dataset.py, gate.py, retrain.py (local training: do NOT use on the Mac).
 - `scripts/` — simulate_user.py, register_model.py, replay.py, seed_prototypes.py, plot_clicks.py, …
 - `notebooks/retrain_colab.ipynb` — Colab fine-tuning of BASE (current_model) on a dataset zip: two seeds -> vNa/vNb;
@@ -89,6 +91,10 @@ python scripts/register_model.py --weights data/weights/v5a.pt --dataset data/re
 python train/gate.py --model data/weights/v5a.pt --baseline data/weights/v4.pt   # then v5b; new classes by name -> live gate
 python -m core.camera_worker --source 0 --weights data/weights/v5b.pt  # PREVIEW a candidate, nothing deployed
 
+# conveyor belt stop (config belt.*; belt starts STOPPED, Resume only from the dashboard)
+python -m core.camera_worker --source 0 --belt sim               # simulated ESP; --belt auto|<port> for hardware
+python scripts/belt_demo.py --source data/annotations/ezyZip-2   # replay as a moving belt, report -> data/demo/belt/
+
 pytest -q
 ```
 
@@ -100,6 +106,10 @@ pytest -q
 - Data rule before training: ≥ 30 verified new-class instances from ≥ 2 videos.
 
 ## Known pitfalls
+- Belt (core/belt_supervisor.py): heartbeats only via BeltController.feed() from the worker's render loop (frame +
+  fresh YOLO + analysis alive); never call allow_run() except for a dashboard Resume command; runtime.close() must stay
+  first in the worker's finally. Novel-object features travel in result["features"] (feature_idx), never in
+  keyframe.json / detections.json.
 - Live camera: the worker and the dashboard share the DB, prototypes.npz and novel_clusters.json across
   processes. Writes are atomic (tmp + os.replace) and a stored labelled/ignored cluster status is never
   overwritten by the novelty upsert; keep it that way when touching core/novelty.py or core/prototypes.py.

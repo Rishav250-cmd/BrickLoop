@@ -86,3 +86,15 @@ live_min_instances: 30            # data rule per new class: verified TRAIN inst
 live_min_sessions: 2              # ... from at least this many camera sessions
 live_test_target: 20               # gate: human-answered live test instances per new class (from >= live_min_sessions)
 live_test_block_max: 40            # longest train block (key frames) the Test review tab moves to test at once
+# Conveyor belt stop (core/belt_supervisor.py, core/belt_controller.py; docs/live_camera.md section 6)
+belt:
+  enabled: true             # true: the camera worker drives the ESP8266 relay (belt starts STOPPED)
+  port: ""                    # "" = find the ESP8266 automatically, "sim" = simulated controller (no hardware)
+  stop_on: fast               # fast (moving belt) | surfaced_cluster (stop when "New part found" surfaces)
+  fast_min_sightings: 2       # fast: the same unknown part in >= 2 key frames ...
+  fast_window_s: 1.0          # ... within 1 s
+  ignore_classes: []          # class names that never stop the belt
+  stop_on_low_confidence: false   # also stop on model detections below live_conf of LABELLED/LEARNING classes
+  direction: auto             # belt motion in the image: auto | +x | -x | +y | -y (linking sightings)
+  keyframe_interval: 0.4      # s between key frames while the belt runs
+  blur_margin: 0.06           # running belt: blur threshold = median blur measured while running + this

@@ -415,6 +415,7 @@ class Analyzer:
         self.stats = {"analyses": 0, "skipped_blur": 0, "skipped_known_drop": 0, "errors": 0,
                       "last_ms": 0.0, "avg_ms": 0.0, "last_error": None,
                       "dropped_last": {}, "dropped_total": {}}
+        self.surface_queue: list[int] = []   # belt stops: clusters to ask about now (drained in process())
         self._job = None
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -624,6 +625,17 @@ class Analyzer:
         self.class_ids = {r["name"]: int(r["id"]) for r in self.connection.execute("SELECT id, name FROM part_class")}
         self._track_vectors, self.suppressed_tracks = {}, set()   # new model -> new ByteTrack ids
 
+    def force_surface(self, cluster_id: int) -> None:
+        """Belt stop on a cluster that has not surfaced yet: ask about it now ("New part found"). Sticky until
+        the user answers; a labelled / ignored answer is never overwritten (core/novelty.py)."""
+        for cluster in self.detector.state.get("clusters", []):
+            if cluster.get("id") == int(cluster_id) and cluster.get("status") not in ("labelled", "ignored"):
+                cluster["forced_asked"] = True
+                cluster["status"] = "asked"
+                self.detector._upsert_cluster(cluster)
+                self.connection.commit()
+                self.detector._save_state(force=True)
+
     def start_learning(self, keyframes: int) -> None:
         self.learned = {"features": 0, "detections": 0}
         self._learned_vectors: list[np.ndarray] = []
@@ -688,6 +700,8 @@ class Analyzer:
         from core.live import centre_inside, roi_pixels
 
         self._apply_model_swap()
+        while self.surface_queue:
+            self.force_surface(self.surface_queue.pop(0))
         if self.learning_remaining > 0:
             return self._learn(job)
         t0 = time.perf_counter()
@@ -783,11 +797,20 @@ class Analyzer:
                             "class_name": sug.get("class_name") or names.get(sug["class_id"], "?"),
                             "confidence": round(float(sug["similarity"]), 3), "bbox": _round(sug["bbox"]),
                             "polygon": _round_poly(sug.get("polygon"))})
+        features = []     # belt supervisor: combined DINOv2+HSV feature per novel object (not in keyframe.json)
         for prop in novelty.get("novel", []):
+            feature = prop.get("cluster_embedding")
             objects.append({"kind": "novel", "detection_id": prop.get("detection_id"), "class_id": None,
                             "class_name": None, "cluster_id": prop.get("cluster_id"), "surfaced": bool(prop.get("surfaced")),
                             "confidence": round(float(prop.get("max_similarity", 0)), 3), "bbox": _round(prop["bbox"]),
-                            "polygon": _round_poly(prop.get("polygon"))})
+                            "polygon": _round_poly(prop.get("polygon")), "track_id": prop.get("track_id"),
+                            "feature_idx": None if feature is None else len(features)})
+            if feature is not None:
+                features.append(np.round(np.asarray(feature, dtype=np.float32), 4).tolist())
+        # below the display confidence (ByteTrack sees them): belt.stop_on_low_confidence
+        low_confidence = [{"class_name": d["class_name"], "confidence": d["confidence"], "bbox": d["bbox"],
+                           "track_id": d["track_id"]} for d in detections
+                          if d["confidence"] < self.display_conf and (roi_px is None or centre_inside(d["bbox"], roi_px))]
         clusters = novelty.get("clusters", [])
         surfaced = [int(c["id"]) for c in clusters if c.get("status") == "asked" and isinstance(c.get("id"), int)]
         elapsed = 1000 * (time.perf_counter() - t0)
@@ -799,20 +822,28 @@ class Analyzer:
                   "surfaced_clusters": surfaced, "pending_clusters": sum(c.get("status") == "pending" for c in clusters),
                   "skip_reason": novelty.get("skip_reason"), "analysis_ms": round(elapsed, 1), "dropped": dropped,
                   "proposal_counts": novelty.get("proposal_counts", {}), "fates": fates,
-                  "blur_threshold": job.get("blur_threshold"), "reason": job.get("reason")}
+                  "blur_threshold": job.get("blur_threshold"), "reason": job.get("reason"),
+                  "frame_time": float(job.get("scene_time", job["time"])), "captured_at": float(job["time"]),
+                  "image_path": str(path), "video": self.video, "width": int(image.shape[1]),
+                  "height": int(image.shape[0]), "model_version_id": self.inference.model_version_id,
+                  "features": features, "low_confidence": low_confidence}
         self.result = result
         prof.add("keyframe", "total", elapsed)
         prof.mark("first key frame analysed", once=True)
         prof.count("key frames analysed")
         atomic_write_json(self.latest / "keyframe.json", {
-            **result, "video": self.video, "session": self.session, "image_path": str(path),
+            **{k: v for k, v in result.items() if k not in ("features", "low_confidence")}, "video": self.video, "session": self.session, "image_path": str(path),
             "width": int(image.shape[1]), "height": int(image.shape[0]), "blur_score": blur})
         return result
 
 
 def live_novelty_config(config: dict) -> dict:
     """NoveltyDetector settings for the live camera (opt-in keys; replay keeps its behaviour)."""
-    return {
+    from core.belt_supervisor import belt_config
+
+    belt = belt_config(config)
+    extra = {"novelty_drop_ratio": float(belt["novelty_drop_ratio"])} if belt["enabled"] else {}
+    return {**extra,
         "proposal_cache": False,                # every key frame is new: no npz per frame
         "defer_commits": True,                  # one DB commit per key frame
         "state_save_interval_s": float(config.get("live_state_save_interval_s", 2.0)),
@@ -850,6 +881,26 @@ def overlays_from(result: dict | None, suppressed_tracks: set, debug: bool, max_
     if not result or time.time() - result["time"] > max_age:
         return []
     return [o for o in result["objects"] if o["kind"] in {"suggestion", "novel"}]
+
+
+# ---------------------------------------------------------------- belt
+def make_belt_runtime(config: dict, out: Path, session: str, model_name: str):
+    """BeltRuntime (core/belt_supervisor.py) when config belt.enabled (or --belt), else None."""
+    from core.belt_supervisor import BeltRuntime, belt_config
+
+    if not belt_config(config)["enabled"]:
+        return None
+    return BeltRuntime(config, out, session, model_name=model_name, log=lambda m: print(m, flush=True))
+
+
+def belt_blur_gate(config: dict):
+    """Blur gate while the belt runs: median blur of key-frame candidates WHILE RUNNING + belt.blur_margin, so
+    the threshold follows the motion blur at the current belt speed (the static gate would skip moving parts)."""
+    from core.belt_supervisor import belt_config
+    from core.live_pipeline import AutoBlur
+
+    return AutoBlur(margin=float(belt_config(config)["blur_margin"]), floor=float(config.get("live_blur_floor", 0.30)),
+                    ceiling=float(config.get("live_blur_ceiling", 0.9)))
 
 
 # ---------------------------------------------------------------- loop
@@ -890,6 +941,13 @@ def run(args, config: dict) -> int:
 
     if args.device:
         config["device"] = args.device
+    if getattr(args, "belt", None):
+        belt = dict(config.get("belt") or {})
+        belt.update({"enabled": False} if args.belt == "off" else
+                    {"enabled": True, "port": "" if args.belt == "auto" else args.belt})
+        config["belt"] = belt
+    if getattr(args, "belt_stop_on", None):
+        config["belt"] = {**(config.get("belt") or {}), "stop_on": args.belt_stop_on}
     if pipeline == "sequential":
         from core.config import _available_device
         config["device"] = _available_device(config.get("device", "auto"))
@@ -994,6 +1052,11 @@ def run(args, config: dict) -> int:
 
     if analyzer is not None and args.learn_background:
         analyzer.start_learning(args.learn_background)
+    from core.belt_supervisor import belt_config as _belt_config
+    belt_cfg = _belt_config(config)
+    running_blur = belt_blur_gate(config)
+    last_belt_result = None
+    runtime = make_belt_runtime(config, out, session, model_path.stem)
     stopper = Stopper()
     started = time.time()
     frame_times: deque[float] = deque(maxlen=30)
@@ -1088,13 +1151,20 @@ def run(args, config: dict) -> int:
                 # key frame for analysis: every `interval` s on a sharp frame, only when the analyzer is free
                 learning = analyzer is not None and analyzer.learning_remaining > 0
                 wait = min(interval, float(config.get("live_learn_interval", 0.4))) if learning else interval
+                belt_running = runtime is not None and runtime.running
+                if belt_running:
+                    wait = min(wait, float(belt_cfg["keyframe_interval"]))
                 if analyzer is not None and time.time() - last_submit >= wait and not (analysis == "thread" and analyzer.busy):
                     t_blur = time.perf_counter()
                     small = cv2.resize(frame, (1620, int(frame.shape[0] * 1620 / frame.shape[1]))) if frame.shape[1] != 1620 else frame
                     last_blur = blur_score(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))  # calibrated on 1620-px frames
                     prof.add("frame", "blur score (key frame candidates)", 1000 * (time.perf_counter() - t_blur))
                     prof.add("blur", "score", last_blur)
-                    if last_blur <= blur_threshold:
+                    threshold = blur_threshold
+                    if belt_running:   # moving belt: threshold from the motion blur measured while running
+                        threshold = max(blur_threshold, running_blur.threshold)
+                        running_blur.add(last_blur)
+                    if last_blur <= threshold:
                         job = {"frame_idx": frame_count, "image": frame.copy(), "detections": tracked,
                                "blur": last_blur, "time": time.time(),
                                # files: scene time = media time, so "3 sightings within 4 s" does not depend on
@@ -1176,8 +1246,20 @@ def run(args, config: dict) -> int:
                     "background": {"features": len(analyzer.background), "learning_remaining": analyzer.learning_remaining,
                                    "learned": analyzer.learned,
                                    "suppressed_detections": analyzer.bg_suppressed}}
+            if runtime is not None:
+                status["belt"] = {"state": runtime.state, "reason": runtime.reason}
             atomic_write_json(latest / "status.json", status)
             prof.add("frame", "write detections.json + status.json", 1000 * (time.perf_counter() - t_json))
+            if runtime is not None:
+                alive = analyzer is not None and (analysis != "thread" or (analyzer._thread is not None
+                                                                          and analyzer._thread.is_alive()))
+                runtime.frame_processed(True, alive, None if alive else "key-frame analysis off")
+                belt_result = analyzer.result if analyzer is not None else None
+                if belt_result is not None and belt_result is not last_belt_result:
+                    last_belt_result = belt_result
+                    runtime.on_result(belt_result, roi_pixels(roi, frame.shape[1], frame.shape[0]))
+                    analyzer.surface_queue.extend(runtime.surface_requests)
+                    runtime.surface_requests.clear()
             prof.add("frame", "loop total", 1000 * (time.perf_counter() - t0))
             if frame_times and len(frame_times) > 1:
                 prof.add("frame", "frame interval (1/fps)", 1000 * (frame_times[-1] - frame_times[-2]))
@@ -1206,6 +1288,8 @@ def run(args, config: dict) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if runtime is not None:
+            runtime.close("worker exited")     # first: stop the belt before anything else can fail
         source.release()
         if analyzer is not None and analysis == "thread":
             analyzer.stop()
@@ -1383,6 +1467,12 @@ def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, 
                             settle_s=float(config.get("live_settle_s", 3.0)))
     keyinfo = {"blur": None, "skipped_blur": 0, "reason": None}
     state = {"roi": roi}
+    from core.belt_supervisor import belt_config as _belt_config
+    belt_cfg = _belt_config(config)
+    runtime = make_belt_runtime(config, out, session, model_path.stem)
+    running_blur = belt_blur_gate(config)
+    policy_static = (policy.min_interval, policy.heartbeat)
+    belt_interval = float(belt_cfg["keyframe_interval"])
     learn_interval = float(config.get("live_learn_interval", 0.4))
 
     def on_detect(index, frame, t_frame, detections):
@@ -1403,8 +1493,9 @@ def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, 
         prof.add("detector", "blur score", 1000 * (time.perf_counter() - t0))
         prof.add("blur", "score", score)
         keyinfo["blur"] = score
-        threshold = blur_gate.threshold
-        blur_gate.add(score)
+        gate = running_blur if runtime is not None and runtime.running else blur_gate   # moving belt: own motion blur
+        threshold = gate.threshold
+        gate.add(score)
         if score > threshold and not learning:
             keyinfo["skipped_blur"] += 1
             prof.count("key frames skipped (blur)")
@@ -1443,6 +1534,17 @@ def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, 
     profile_path = out / "profile" / "worker.json"
     prof.info.update(source=str(args.source), source_kind=source.kind, imgsz=imgsz, analysis=analysis,
                      pipeline="threaded", session=session, analyze_every_s=interval)
+    last_belt_idx = None
+
+    def analysis_alive() -> tuple[bool, str | None]:
+        if client is None:
+            return False, "key-frame analysis off"
+        if client.state != "ready":
+            return False, f"analysis {client.state}"
+        if time.time() - client.last_message > float(belt_cfg["analysis_timeout_s"]):
+            return False, "analysis process not answering"
+        return True, None
+
     try:
         while not stopper.stop and not stop_flag.exists():
             if args.max_frames and rendered >= args.max_frames:
@@ -1483,7 +1585,12 @@ def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, 
                     if request.get("source_key", key) == key:
                         client.start_learning(int(request.get("keyframes", 8)))
                         print(f"[camera] learning background for {client.learning_remaining} key frames", flush=True)
+            if runtime is not None:   # key frames every belt.keyframe_interval while the belt runs
+                policy.min_interval, policy.heartbeat = (belt_interval, belt_interval) if runtime.running else policy_static
             if frame is None or index == last_index:
+                if runtime is not None:     # no new camera frame for 0.2 s: no heartbeat
+                    a_ok, a_why = analysis_alive()
+                    runtime.frame_processed(False, a_ok, "camera frozen: no new frame")
                 if grabber.ended:
                     print("[camera] source ended", flush=True)
                     break
@@ -1533,6 +1640,9 @@ def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, 
                     n_sugg = sum(o["kind"] == "suggestion" for o in overlays)
                     surfaced = len(result["surfaced_clusters"]) if result else 0
                     info = f"? {n_novel}  suggested {n_sugg}  hidden {len(hidden)}" + (f"  NEW PART x{surfaced}" if surfaced else "")
+            if runtime is not None:
+                info = f"BELT {runtime.state}" + (f" ({runtime.reason[:40]})" if runtime.state == "STOPPED" else "") \
+                    + (f" | {info}" if info else "")
             t_draw = time.perf_counter()
             annotated = draw(frame, visible, counts, fps, model_name + (" PREVIEW (not deployed)" if preview else ""),
                              stale=det_index != index, overlays=overlays,
@@ -1560,6 +1670,16 @@ def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, 
                     "detections": visible, "suppressed": hidden, "outside_roi": outside,
                     "overlays": [o for o in overlays if o["kind"] != "fate"]})
                 prof.add("frame", "file fallback write (throttled)", 1000 * (time.perf_counter() - t_pub))
+            if runtime is not None:
+                fresh = detector.state == "running" and det_time and time.time() - det_time <= float(belt_cfg["detector_timeout_s"])
+                a_ok, a_why = analysis_alive()
+                runtime.frame_processed(bool(fresh), a_ok, a_why if fresh else f"detector {detector.state}: no fresh YOLO result")
+                if result is not None and result.get("frame_idx") != last_belt_idx:
+                    last_belt_idx = result.get("frame_idx")
+                    runtime.on_result(result, roi_px)
+                    for cluster_id in runtime.surface_requests:
+                        client.surface(cluster_id)
+                    runtime.surface_requests.clear()
             if now - last_status >= 0.5 or rendered == 1:
                 last_status = now
                 status = {
@@ -1592,6 +1712,8 @@ def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, 
                         "background": {"features": client.background_features,
                                        "learning_remaining": client.learning_remaining,
                                        "learned": client.learned, "suppressed_detections": client.bg_suppressed}}
+                if runtime is not None:
+                    status["belt"] = {"state": runtime.state, "reason": runtime.reason}
                 hub.set_status(status)
                 atomic_write_json(latest / "status.json", status)
             prof.add("frame", "render loop total", 1000 * (time.perf_counter() - t0))
@@ -1612,6 +1734,8 @@ def run_threaded(args, config: dict, prof: Profiler, source: Source, out: Path, 
     except KeyboardInterrupt:
         pass
     finally:
+        if runtime is not None:
+            runtime.close("worker exited")     # first: stop the belt before anything else can fail
         grabber.stop()
         detector.stop()
         if client is not None:
@@ -1690,6 +1814,9 @@ def parse_args(argv=None):
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--blur-threshold", type=float, help="key-frame blur gate (default config live_blur_threshold)")
+    parser.add_argument("--belt", help="override config belt: sim (simulated controller), auto (find the ESP8266), "
+                                       "a serial port, or off")
+    parser.add_argument("--belt-stop-on", choices=["fast", "surfaced_cluster"], help="override config belt.stop_on")
     parser.add_argument("--profile", action="store_true",
                         help="measure startup, per-frame and per-key-frame timings -> <out>/profile/worker.json")
     return parser.parse_args(argv)

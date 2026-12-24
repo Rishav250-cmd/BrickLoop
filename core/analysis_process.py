@@ -7,7 +7,7 @@ talks to it through three queues:
     jobs     LatestQueue (max 1): {"frame_idx", "image", "detections", "blur", "time"}; older jobs are dropped
     results  {"type": "state", "state": "loading"|"ready"|"error", ...} and
              {"type": "result", "result": <key-frame result or None>, "stats", "suppressed_tracks", ...}
-    control  ("swap", weights) | ("learn", n) | ("roi", roi) | ("stop",)
+    control  ("swap", weights) | ("learn", n) | ("roi", roi) | ("surface", cluster_id) | ("stop",)
 
 Models load here in the background (status "loading analysis…"); the camera shows frames meanwhile.
 """
@@ -84,6 +84,11 @@ def analysis_main(params: dict, jobs, results, control) -> None:
                 stop = True
             elif kind == "learn":
                 analyzer.start_learning(int(message[1]))
+            elif kind == "surface":
+                try:
+                    analyzer.force_surface(int(message[1]))
+                except Exception as error:  # noqa: BLE001
+                    analyzer.stats["last_error"] = f"surface failed: {error}"
             elif kind == "roi":
                 analyzer.gate.roi = message[1]
                 analyzer.update_area_limit()
@@ -151,6 +156,7 @@ class AnalysisClient:
         self.state = "starting"
         self.error: str | None = None
         self.started = time.time()
+        self.last_message = time.time()       # belt watchdog: the analysis process is alive and answering
         self.ready_s: float | None = None
         self.video = None
         self.result: dict | None = None
@@ -198,6 +204,7 @@ class AnalysisClient:
                 continue
             except (EOFError, OSError):
                 return
+            self.last_message = time.time()
             for key in ("stats", "learned"):
                 if key in message:
                     setattr(self, key, message[key])
@@ -229,6 +236,9 @@ class AnalysisClient:
     def start_learning(self, keyframes: int) -> None:
         self.learning_remaining = int(keyframes)
         self.control.put(("learn", int(keyframes)))
+
+    def surface(self, cluster_id: int) -> None:
+        self.control.put(("surface", int(cluster_id)))
 
     def set_roi(self, roi) -> None:
         self.control.put(("roi", roi))

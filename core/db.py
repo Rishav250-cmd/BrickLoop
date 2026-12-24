@@ -165,6 +165,8 @@ def init_db(db_path: str | Path | None = None) -> sqlite3.Connection:
     config = load_config()
     connection = connect(db_path or config["db_path"])
     connection.executescript(SCHEMA)
+    from core.belt_supervisor import BELT_EVENT_SQL
+    connection.executescript(BELT_EVENT_SQL)   # belt stop log (core/belt_supervisor.py)
     label_columns = {row[1] for row in connection.execute("PRAGMA table_info(label)")}
     if "hard_example" not in label_columns:
         connection.execute("ALTER TABLE label ADD COLUMN hard_example INTEGER NOT NULL DEFAULT 0")

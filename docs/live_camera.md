@@ -302,3 +302,150 @@ The camera swaps back within a second.
 To force a model by hand in a running worker, write the flag yourself:
 `echo '{"weights": "data/weights/v4.pt"}' > data/live/reload.flag`.
 A worker started with an explicit `--weights` ignores config changes and follows only `reload.flag`.
+
+## 6. Conveyor belt: stop on a new part
+
+The camera worker can stop the conveyor when a new part enters the work area, so you can label it.
+
+**Hardware.** An ESP8266 sits on USB (firmware `belt_relay_esp8266.ino`). Relay COM goes to drive DI3 and NC to
+drive GND. DI3 is the drive's "External fault" input. When the relay stops the belt, the drive shows a fault. To
+restart, press **STOP/RST** on the drive, then **Resume** in the dashboard, then **RUN** on the drive. The
+emergency stop is hard-wired and the software never controls it.
+
+**Code.**
+- `core/belt_controller.py`: `BeltController` (serial) and `SimBeltController` (`belt.port: "sim"`).
+- `core/belt_supervisor.py`: the stop rule (`BeltSupervisor`) and the worker side (`BeltRuntime`).
+
+**Turning it on.** Set `belt.enabled: true` in `config.yaml`, or start the worker with
+`--belt sim|auto|<port>|off`.
+
+| key | default | meaning |
+|---|---|---|
+| `belt.enabled` | false | worker drives the relay |
+| `belt.port` | `""` | `""` = find the ESP8266; `sim` = simulated controller, no hardware |
+| `belt.stop_on` | fast | `fast` (moving belt) or `surfaced_cluster` (stop when "New part found" surfaces) |
+| `belt.fast_min_sightings` / `fast_window_s` | 2 / 1.0 | fast: the same unknown part in ≥ 2 key frames within 1 s |
+| `belt.ignore_classes` | [] | classes that never stop the belt |
+| `belt.stop_on_low_confidence` | false | also stop on model detections below `live_conf` of LABELLED / LEARNING classes |
+| `belt.direction` | auto | belt motion in the image (`+x`, `-x`, `+y`, `-y`) for linking sightings |
+| `belt.keyframe_interval` | 0.4 | s between key frames while the belt runs (1.0 s heartbeat when stopped) |
+| `belt.blur_margin` | 0.06 | running belt: blur threshold = median blur measured *while running* + this |
+
+### What counts as a new part
+
+Only objects whose centre lies **inside the work area** count. Of those, a part counts if it is:
+- a **novel proposal**: unknown, and not a suggestion of any class, or
+- with `stop_on_low_confidence`, a model detection below the display confidence whose class is LABELLED or LEARNING.
+
+These never stop the belt:
+- suggestions;
+- model detections;
+- suppressed ("Not a part") detections;
+- proposals that match the not-a-part memory or the learned background (the analysis drops them before the result);
+- AUTO classes and `ignore_classes`.
+
+**Linking sightings (`fast`).** Two key frames see the same part if any of these hold:
+- it has the same ByteTrack / proposal track id;
+- the boxes overlap (IoU ≥ 0.3);
+- its DINOv2+HSV feature is similar (cosine ≥ 0.80) **and** the box moved at most `max_shift_per_s` (1.5 work-area
+  lengths per second) along `belt.direction`, with a similar size.
+
+FastSAM gives a moving part a new track id in every key frame, so the third rule carries most of the linking.
+
+**On a moving belt:**
+- key frames come every `belt.keyframe_interval`;
+- the blur gate uses its own median, measured while the belt runs, so motion blur at the current speed does not
+  skip every key frame;
+- the "known count dropped" skip is off (`belt.novelty_drop_ratio: 1.0`), because parts leaving the view are
+  normal on a belt.
+
+### What happens on a stop
+
+1. `belt.stop(reason)` is sent first.
+2. The trigger key frame (box drawn) and the crop are saved to `data/live/belt/stops/`.
+3. The cluster is set to *asked*, so it appears as "New part found" (`forced_asked`). A labelled or ignored answer
+   is never overwritten.
+4. A `belt_event` row is written with the time, event, reason, cluster / track / detection id, frame and crop
+   paths, model version, session, and `latency_ms`.
+5. The part goes on the **freeze list**. It is followed by track id or feature + position as it rides on, and it
+   never stops the belt again. It is forgotten after `freeze_ttl_s` (8 s) unseen. Each stop uses a cluster at
+   most once in `surfaced_cluster` mode.
+
+`latency_ms` is the time from the first sighting in the work area to the stop command. The part may have entered
+up to one key-frame interval before its first sighting.
+
+### Dashboard (Live camera tab)
+
+- **Belt panel**:
+  - RUNNING / STOPPED, the reason, how long ago;
+  - ESP connected, heartbeat count, the rule, the measured key-frame interval;
+  - **Stop** and **Resume** buttons, and the drive note.
+- **Red banner "Belt stopped – new part found"** with the crop, the frozen frame, and the time from work area to
+  stop. Its buttons call the same functions as the "New part found" banner, followed by propagation:
+  - **Label it**: name or existing class, the whole cluster (`label_cluster`);
+  - **Not a part**: `ignore_cluster`, or `suppress_detection` / `not_a_part_proposal`;
+  - **Relabel**: only this object (`live.relabel`).
+- **Resume** is enabled only after the question is answered. **Resume anyway** is allowed and logged
+  (`belt_event.forced = 1`).
+- **Stop history**: the last 15 events.
+
+The dashboard talks to the worker through `data/live/belt/command.json`. The worker writes
+`data/live/belt/status.json`.
+
+### Safety rules
+
+- **The belt starts STOPPED.** `allow_run()` is only called for a Resume command. A command file left over from
+  an earlier run is deleted at startup.
+- **Resume is refused** (logged as `resume_refused`) while any of these hold:
+  - the question is unanswered (unless "Resume anyway");
+  - the ESP is not connected;
+  - camera frames are not processed;
+  - the key-frame analysis is off or not ready.
+- **Heartbeats are sent only while frames are processed.** "Processed" means all three of:
+  - a new camera frame was rendered;
+  - the YOLO result is younger than 1.5 s;
+  - the analysis process answered in the last 5 s.
+
+  Any of these stopping ends the heartbeats after 0.5 s (`feed_timeout_s`), and the ESP stops the belt 1 s later.
+  The worker also sends an explicit stop after 1 s (`heartbeat_lost` event).
+- **Worker exit, exception, SIGTERM or Ctrl+C:** `runtime.close()` in the loop's `finally` sends a stop.
+- **Kill -9 or an unplugged cable:** the serial port closes, heartbeats stop, and the ESP fail-safe stops the belt.
+
+### Try it without hardware
+
+```bash
+python -m core.camera_worker --source 0 --belt sim                         # dashboard works the same
+python scripts/belt_demo.py --source data/annotations/ezyZip-2 --seconds 120   # replay as a moving belt
+```
+
+`belt_demo.py` runs the real worker (threaded pipeline, analysis process, simulated ESP) on isolated copies of the
+DB and prototypes in `data/demo/belt/<name>/`. It uses M0, so the blue pin is the new part. A simulated user
+answers every stop after 2 s:
+- `--answer gt` (default): from the ground truth, like an operator. **Label it** on the blue pin, **Not a part**
+  on anything else.
+- `--answer anyway`: no answer, only "Resume anyway".
+
+It reports:
+- the key-frame interval while running;
+- first sighting → stop (ms);
+- stops and false stops per minute of running belt (a stop is false unless its box lies on a ground-truth blue pin).
+
+The report is written to `report.json`.
+
+Measured on this Mac (MPS), 15 fps replay, whole frame as work area, no learned background:
+
+| replay (120 s, `--answer gt`) | analysis / key frame | key-frame interval running (median / p90) | first sighting → stop (median / max) | true stops | false stops / min running | false stops 1st / 2nd minute |
+|---|---|---|---|---|---|---|
+| ezyZip-2 | 546 ms | 0.49 / 0.89 s | 1184 / 2456 ms | 1 (blue pin) | 8.4 | 9 / 2 |
+| ezyZip-3 | 996 ms | 0.92 / 1.32 s | 2355 / 4065 ms | 1 (blue pin) | 7.0 | 9 / 0 |
+| ezyZip-2, `--answer anyway` (90 s) | 550 ms | 0.43 / 0.85 s | 1072 / 1424 ms | 1 | 14.6 | never answered |
+
+The second blue pin never stopped the belt: after **Label it**, it is a suggestion. There were no heartbeat losses.
+The key-frame interval cannot be shorter than one analysis (FastSAM + DINOv2 on MPS). On ezyZip-3 (more
+proposals) that is ~1 s, so `belt.keyframe_interval: 0.4` is not reached there, and the queue drops the waiting key frame.
+
+**Why the false stops happen.** They are the sorting box itself: transparent divider clips, the embossed logo,
+the tray edge. In real use, **Learn background** with the empty work area removes most of them before the first
+run, and every "Not a part" answer removes one kind for good. Latency is about one key-frame interval plus one
+analysis (~0.5 s on MPS), because `fast` needs two sightings. `fast_min_sightings: 1` would halve it, at the cost
+of more false stops.
